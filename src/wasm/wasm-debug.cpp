@@ -35,6 +35,7 @@
 #endif
 
 #include "llvm/ObjectYAML/DWARFYAML.h"
+#include "llvm/Support/LEB128.h"
 #include "llvm/include/llvm/DebugInfo/DWARFContext.h"
 
 std::error_code dwarf2yaml(llvm::DWARFContext& DCtx, llvm::DWARFYAML::Data& Y);
@@ -320,8 +321,9 @@ struct LineState {
       newOpcodes.push_back(item);
     }
     if (discriminator != old.discriminator) {
-      // len = 1 (subopcode) + 4 (wasm32 address)
-      auto item = makeItem(llvm::dwarf::DW_LNE_set_discriminator, 5);
+      // The discriminator is ULEB128, unlike the fixed-width set_address.
+      auto item = makeItem(llvm::dwarf::DW_LNE_set_discriminator,
+                           1 + llvm::getULEB128Size(discriminator));
       item.Data = discriminator;
       newOpcodes.push_back(item);
     }

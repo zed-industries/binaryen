@@ -1,4 +1,6 @@
 import os
+import re
+import struct
 import subprocess
 
 from scripts.test import shared
@@ -7,6 +9,69 @@ from . import utils
 
 
 class DWARFTest(utils.BinaryenTestCase):
+    def test_discriminator_encoding(self):
+        # Discriminators use ULEB128, not the target's address width. Keep
+        # following opcodes adjacent so an over-read corrupts observable rows.
+        for discriminator, encoded in [(2, b'\x02'),
+                                       (128, b'\x80\x01'),
+                                       (16384, b'\x80\x80\x01')]:
+            with self.subTest(discriminator=discriminator):
+                prologue = bytes([
+                    1, 1, 1, 251, 14, 13,
+                    0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1,
+                ]) + b'\0discriminator.c\0\0\0\0\0'
+                discriminator_op = b'\0' + bytes([1 + len(encoded)]) + b'\x04' + encoded
+                program = (
+                    b'\0\x05\x02' + struct.pack('<I', 3)  # set_address
+                    + b'\x03\x09'  # advance_line to 10
+                    + discriminator_op + b'\x01'  # copy
+                    + b'\x02\x02\x03\x01'  # advance_pc and advance_line
+                    + b'\0\x02\x04\x07\x01'  # discriminator 7 and copy
+                    + b'\x02\x01\0\x01\x01'  # advance_pc and end_sequence
+                )
+                lines = struct.pack('<HI', 4, len(prologue)) + prologue + program
+                # A DWARF v4 CU associates this line table with the function.
+                abbrev = bytes([
+                    1, 0x11, 0,  # compile_unit, no children
+                    0x10, 0x17,  # stmt_list: sec_offset
+                    0x11, 1, 0x12, 1,  # low_pc and high_pc: addr
+                    3, 8, 0, 0, 0,  # name: string, terminators
+                ])
+                unit = (struct.pack('<HIB', 4, 0, 4) + b'\x01'
+                        + struct.pack('<III', 0, 2, 6) + b'discriminator.c\0')
+                # (module (func (export "f") (param i32) (result i32)
+                #   local.get 0)); instruction offsets in CODE are 3 and 5.
+                module = (
+                    b'\0asm\x01\0\0\0'
+                    b'\x01\x06\x01\x60\x01\x7f\x01\x7f'
+                    b'\x03\x02\x01\x00'
+                    b'\x07\x05\x01\x01f\x00\x00'
+                    b'\x0a\x06\x01\x04\x00\x20\x00\x0b'
+                    + dwarf_section('.debug_abbrev', abbrev)
+                    + dwarf_section('.debug_info', struct.pack('<I', len(unit)) + unit)
+                    + dwarf_section('.debug_line', struct.pack('<I', len(lines)) + lines)
+                )
+                with open('discriminator.wasm', 'wb') as output:
+                    output.write(module)
+                result = shared.run_process(
+                    shared.WASM_OPT + [
+                        'discriminator.wasm', '-g', '--dwarfdump',
+                        '--roundtrip', '--dwarfdump',
+                        '--roundtrip', '--dwarfdump', '-o', 'roundtrip.wasm',
+                    ], capture_output=True)
+                self.assertEqual(result.stderr, '')
+                rows = re.findall(
+                    r'^\s+0x[0-9a-f]+\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)\s+([^\n]+)',
+                    result.stdout, re.MULTILINE)
+                expected = [
+                    ('10', str(discriminator), 'is_stmt'),
+                    ('11', '7', 'is_stmt'),
+                    ('11', '0', 'is_stmt end_sequence'),
+                ]
+                self.assertEqual(rows, expected * 3)
+                with open('roundtrip.wasm', 'rb') as output:
+                    self.assertIn(discriminator_op, output.read())
+
     def test_no_crash(self):
         # run dwarf processing on some interesting large files, too big to be
         # worth putting in passes where the text output would be massive. We
@@ -50,3 +115,10 @@ class DWARFTest(utils.BinaryenTestCase):
         a_size = os.path.getsize('a.wasm')
         c_size = os.path.getsize('c.wasm')
         self.assertLess((100 * abs(a_size - c_size)) / c_size, 1)
+
+
+def dwarf_section(name, contents):
+    payload = bytes([len(name)]) + name.encode('ascii') + contents
+    # These small fixture sections use single-byte ULEB128 lengths.
+    assert len(payload) < 128
+    return b'\0' + bytes([len(payload)]) + payload
