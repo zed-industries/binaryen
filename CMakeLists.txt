@@ -104,6 +104,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
   endif()
 endif()
 
+# Trunk identifies wasm-opt by the third whitespace-separated version token.
+set(BINARYEN_VERSION "" CACHE STRING "Override the reported tool version")
+if(BINARYEN_VERSION)
+  set(PROJECT_VERSION "${BINARYEN_VERSION}")
+endif()
+
 configure_file(config.h.in config.h)
 
 # Configure threads
