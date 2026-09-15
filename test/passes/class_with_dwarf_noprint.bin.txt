@@ -319,7 +319,7 @@ Abbrev table for offset: 0x00000000
 0x00000101:     DW_TAG_variable [21]  
                   DW_AT_location [DW_FORM_sec_offset]	(0x00000000: 
                      [0x00000022,  0x0000002a): DW_OP_constu 0x2a, DW_OP_stack_value
-                     [0x00000007,  0x00000007): DW_OP_WASM_location 0x0 +1, DW_OP_stack_value)
+                     [0x00000015,  0x00000015): DW_OP_WASM_location 0x0 +1, DW_OP_stack_value)
                   DW_AT_name [DW_FORM_strp]	( .debug_str[0x00000159] = "rng2")
                   DW_AT_decl_file [DW_FORM_data1]	("/tmp/emscripten_test_wasm3_2u9tontv/src.cpp")
                   DW_AT_decl_line [DW_FORM_data1]	(25)
@@ -336,12 +336,12 @@ Abbrev table for offset: 0x00000000
 
 0x0000011f:     DW_TAG_lexical_block [22] *
                   DW_AT_low_pc [DW_FORM_addr]	(0x0000000000000030)
-                  DW_AT_high_pc [DW_FORM_data4]	(0xffffffd0)
+                  DW_AT_high_pc [DW_FORM_data4]	(0x00000000)
 
 0x00000128:       DW_TAG_variable [21]  
                     DW_AT_location [DW_FORM_sec_offset]	(0x00000046: 
                        [0x00000022,  0x0000002a): DW_OP_consts +0, DW_OP_stack_value
-                       [0x00000007,  0x00000007): DW_OP_WASM_location 0x0 +3, DW_OP_stack_value)
+                       [0x00000015,  0x00000015): DW_OP_WASM_location 0x0 +3, DW_OP_stack_value)
                     DW_AT_name [DW_FORM_strp]	( .debug_str[0x00000164] = "i")
                     DW_AT_decl_file [DW_FORM_data1]	("/tmp/emscripten_test_wasm3_2u9tontv/src.cpp")
                     DW_AT_decl_line [DW_FORM_data1]	(27)
@@ -353,7 +353,7 @@ Abbrev table for offset: 0x00000000
 
 0x00000140:         DW_TAG_variable [21]  
                       DW_AT_location [DW_FORM_sec_offset]	(0x0000009b: 
-                         [0x00000007,  0x00000007): DW_OP_WASM_location 0x0 +5, DW_OP_stack_value)
+                         [0x00000015,  0x00000015): DW_OP_WASM_location 0x0 +5, DW_OP_stack_value)
                       DW_AT_name [DW_FORM_strp]	( .debug_str[0x00000166] = "x2")
                       DW_AT_decl_file [DW_FORM_data1]	("/tmp/emscripten_test_wasm3_2u9tontv/src.cpp")
                       DW_AT_decl_line [DW_FORM_data1]	(29)
@@ -361,7 +361,7 @@ Abbrev table for offset: 0x00000000
 
 0x0000014f:         DW_TAG_variable [21]  
                       DW_AT_location [DW_FORM_sec_offset]	(0x000000b1: 
-                         [0x00000007,  0x00000007): DW_OP_WASM_location 0x0 +6, DW_OP_stack_value)
+                         [0x00000015,  0x00000015): DW_OP_WASM_location 0x0 +6, DW_OP_stack_value)
                       DW_AT_name [DW_FORM_strp]	( .debug_str[0x00000169] = "x1")
                       DW_AT_decl_file [DW_FORM_data1]	("/tmp/emscripten_test_wasm3_2u9tontv/src.cpp")
                       DW_AT_decl_line [DW_FORM_data1]	(28)
@@ -399,7 +399,7 @@ Abbrev table for offset: 0x00000000
 
 0x0000018e:           DW_TAG_formal_parameter [25]  
                         DW_AT_location [DW_FORM_sec_offset]	(0x00000082: 
-                           [0x00000007,  0x00000007): DW_OP_constu 0x3f800000, DW_OP_stack_value)
+                           [0x00000015,  0x00000015): DW_OP_constu 0x3f800000, DW_OP_stack_value)
                         DW_AT_abstract_origin [DW_FORM_ref4]	(cu + 0x00d8 => {0x000000d8} "max")
 
 0x00000197:           NULL
@@ -426,7 +426,7 @@ Abbrev table for offset: 0x00000000
 .debug_loc contents:
 0x00000000: 
             [0x0000001c,  0x00000024): DW_OP_constu 0x2a, DW_OP_stack_value
-            [0x00000001,  0x00000001): DW_OP_WASM_location 0x0 +1, DW_OP_stack_value
+            [0x0000000f,  0x0000000f): DW_OP_WASM_location 0x0 +1, DW_OP_stack_value
 
 0x00000023: 
             [0x0000001c,  0x00000024): DW_OP_consts +0, DW_OP_stack_value
@@ -434,19 +434,19 @@ Abbrev table for offset: 0x00000000
 
 0x00000046: 
             [0x0000001c,  0x00000024): DW_OP_consts +0, DW_OP_stack_value
-            [0x00000001,  0x00000001): DW_OP_WASM_location 0x0 +3, DW_OP_stack_value
+            [0x0000000f,  0x0000000f): DW_OP_WASM_location 0x0 +3, DW_OP_stack_value
 
 0x00000069: 
             [0x00000026,  0x00000096): DW_OP_constu 0x3f800000, DW_OP_stack_value
 
 0x00000082: 
-            [0x00000001,  0x00000001): DW_OP_constu 0x3f800000, DW_OP_stack_value
+            [0x0000000f,  0x0000000f): DW_OP_constu 0x3f800000, DW_OP_stack_value
 
 0x0000009b: 
-            [0x00000001,  0x00000001): DW_OP_WASM_location 0x0 +5, DW_OP_stack_value
+            [0x0000000f,  0x0000000f): DW_OP_WASM_location 0x0 +5, DW_OP_stack_value
 
 0x000000b1: 
-            [0x00000001,  0x00000001): DW_OP_WASM_location 0x0 +6, DW_OP_stack_value
+            [0x0000000f,  0x0000000f): DW_OP_WASM_location 0x0 +6, DW_OP_stack_value
 
 .debug_line contents:
 debug_line[0x00000000]

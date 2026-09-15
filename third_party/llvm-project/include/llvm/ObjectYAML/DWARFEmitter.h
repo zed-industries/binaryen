@@ -43,6 +43,9 @@ void EmitDebugLine(raw_ostream &OS, const Data &DI);
 //               offsets into the debug line section.
 void ComputeDebugLine(Data &DI, std::vector<size_t>& computedLengths);
 
+// Compute canonical CU lengths and section-relative CU/DIE offsets.
+void ComputeDebugInfoLayout(Data &DI);
+
 Expected<StringMap<std::unique_ptr<MemoryBuffer>>>
 EmitDebugSections(StringRef YAMLString, bool ApplyFixups = false,
                   bool IsLittleEndian = sys::IsLittleEndianHost);

@@ -72,7 +72,19 @@ void dumpDebugARanges(DWARFContext &DCtx, DWARFYAML::Data &Y) {
   uint64_t Offset = 0;
   DWARFDebugArangeSet Set;
 
-  while (Set.extract(ArangesData, &Offset)) {
+  while (ArangesData.isValidOffset(Offset)) {
+    uint64_t Start = Offset;
+    // extract() returns false for a valid empty contribution too.
+    Set.extract(ArangesData, &Offset);
+    const auto &Header = Set.getHeader();
+    if (Header.Version != 2 || Header.SegSize != 0 ||
+        (Header.AddrSize != 4 && Header.AddrSize != 8) ||
+        Offset <= Start || Offset != Start + Header.Length + 4)
+      report_fatal_error("invalid DWARF aranges contribution");
+    uint64_t Terminator = Offset - Header.AddrSize * 2;
+    if (ArangesData.getUnsigned(&Terminator, Header.AddrSize) != 0 ||
+        ArangesData.getUnsigned(&Terminator, Header.AddrSize) != 0)
+      report_fatal_error("unterminated DWARF aranges contribution");
     DWARFYAML::ARange Range;
     Range.Length.setLength(Set.getHeader().Length);
     Range.Version = Set.getHeader().Version;
@@ -153,43 +165,63 @@ void dumpDebugLoc(DWARFContext &DCtx, DWARFYAML::Data &Y) { // XXX BINARYEN
   }
 }
 
-void dumpPubSection(DWARFContext &DCtx, DWARFYAML::PubSection &Y,
-                    DWARFSection Section) {
+void dumpPubSection(DWARFContext &DCtx,
+                    std::vector<DWARFYAML::PubSection> &Contributions,
+                    DWARFSection Section, bool IsGNUStyle = false) {
   DWARFDataExtractor PubSectionData(DCtx.getDWARFObj(), Section,
                                     DCtx.isLittleEndian(), 0);
   uint64_t Offset = 0;
-  dumpInitialLength(PubSectionData, Offset, Y.Length);
-  Y.Version = PubSectionData.getU16(&Offset);
-  Y.UnitOffset = PubSectionData.getU32(&Offset);
-  Y.UnitSize = PubSectionData.getU32(&Offset);
-  while (Offset < Y.Length.getLength()) {
-    DWARFYAML::PubEntry NewEntry;
-    NewEntry.DieOffset = PubSectionData.getU32(&Offset);
-    if (Y.IsGNUStyle)
-      NewEntry.Descriptor = PubSectionData.getU8(&Offset);
-    NewEntry.Name = PubSectionData.getCStr(&Offset);
-    Y.Entries.push_back(NewEntry);
+  while (Offset < Section.Data.size()) {
+    DWARFYAML::PubSection Y{};
+    Y.IsGNUStyle = IsGNUStyle;
+    if (Section.Data.size() - Offset < 4)
+      report_fatal_error("truncated DWARF public index length");
+    dumpInitialLength(PubSectionData, Offset, Y.Length);
+    if (Y.Length.isDWARF64())
+      report_fatal_error("DWARF64 public indexes are not supported");
+    if (Y.Length.getLength() < 14 ||
+        Y.Length.getLength() > Section.Data.size() - Offset)
+      report_fatal_error("invalid DWARF public index length");
+    uint64_t End = Offset + Y.Length.getLength();
+    Y.Version = PubSectionData.getU16(&Offset);
+    if (Y.Version != 2)
+      report_fatal_error("unsupported DWARF public index version");
+    Y.UnitOffset = PubSectionData.getU32(&Offset);
+    Y.UnitSize = PubSectionData.getU32(&Offset);
+    bool Terminated = false;
+    while (Offset + 4 <= End) {
+      DWARFYAML::PubEntry NewEntry{};
+      NewEntry.DieOffset = PubSectionData.getU32(&Offset);
+      if (uint32_t(NewEntry.DieOffset) == 0) {
+        Terminated = true;
+        break;
+      }
+      if (Y.IsGNUStyle)
+        NewEntry.Descriptor = PubSectionData.getU8(&Offset);
+      NewEntry.Name = PubSectionData.getCStr(&Offset);
+      if (Offset > End)
+        report_fatal_error("DWARF public index entry crosses its contribution");
+      Y.Entries.push_back(NewEntry);
+    }
+    if (!Terminated)
+      report_fatal_error("unterminated DWARF public index contribution");
+    Contributions.push_back(std::move(Y));
+    Offset = End;
   }
 }
 
 void dumpDebugPubSections(DWARFContext &DCtx, DWARFYAML::Data &Y) {
   const DWARFObject &D = DCtx.getDWARFObj();
-  Y.PubNames.IsGNUStyle = false;
   dumpPubSection(DCtx, Y.PubNames, D.getPubnamesSection());
-
-  Y.PubTypes.IsGNUStyle = false;
   dumpPubSection(DCtx, Y.PubTypes, D.getPubtypesSection());
-
-  Y.GNUPubNames.IsGNUStyle = true;
-  dumpPubSection(DCtx, Y.GNUPubNames, D.getGnuPubnamesSection());
-
-  Y.GNUPubTypes.IsGNUStyle = true;
-  dumpPubSection(DCtx, Y.GNUPubTypes, D.getGnuPubtypesSection());
+  dumpPubSection(DCtx, Y.GNUPubNames, D.getGnuPubnamesSection(), true);
+  dumpPubSection(DCtx, Y.GNUPubTypes, D.getGnuPubtypesSection(), true);
 }
 
 void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
   for (const auto &CU : DCtx.compile_units()) {
     DWARFYAML::Unit NewUnit;
+    NewUnit.Offset = CU->getOffset();
     NewUnit.Length.setLength(CU->getLength());
     NewUnit.Version = CU->getVersion();
     if(NewUnit.Version >= 5)
@@ -200,6 +232,7 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
     NewUnit.AddrSize = CU->getAddressByteSize();
     for (auto DIE : CU->dies()) {
       DWARFYAML::Entry NewEntry;
+      NewEntry.Offset = DIE.getOffset();
       DataExtractor EntryData = CU->getDebugInfoExtractor();
       uint64_t offset = DIE.getOffset();
 

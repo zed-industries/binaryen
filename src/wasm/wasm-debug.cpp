@@ -34,6 +34,9 @@
 #pragma clang diagnostic pop
 #endif
 
+#include "../../third_party/llvm-project/DWARFVisitor.h"
+#include "llvm/DebugInfo/DWARF/DWARFAttribute.h"
+#include "llvm/DebugInfo/DWARF/DWARFExpression.h"
 #include "llvm/ObjectYAML/DWARFYAML.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/include/llvm/DebugInfo/DWARFContext.h"
@@ -145,6 +148,7 @@ struct LineState {
   bool basicBlock = false;
   bool prologueEnd = false;
   bool epilogueBegin = false;
+  bool endSequence = false;
   // Each instruction is part of a sequence, all of which get the same ID. The
   // order within a sequence may change if binaryen reorders things, which means
   // that we can't track the end_sequence location and assume it is at the end -
@@ -171,6 +175,7 @@ struct LineState {
             break;
           }
           case llvm::dwarf::DW_LNE_end_sequence: {
+            endSequence = true;
             return true;
           }
           case llvm::dwarf::DW_LNE_set_discriminator: {
@@ -358,6 +363,8 @@ struct LineState {
   void resetAfterLine() {
     prologueEnd = false;
     epilogueBegin = false;
+    basicBlock = false;
+    discriminator = 0;
   }
 
 private:
@@ -387,6 +394,8 @@ private:
 struct AddrExprMap {
   std::unordered_map<BinaryLocation, Expression*> startMap;
   std::unordered_map<BinaryLocation, Expression*> endMap;
+  std::vector<BinaryLocations::Span> spans;
+  std::vector<BinaryLocation> boundaries;
 
   // Some instructions have delimiter binary locations, like the else and end in
   // and if. Track those separately, including their expression and their id
@@ -408,6 +417,30 @@ struct AddrExprMap {
         add(expr, delim);
       }
     }
+    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+      return a.start < b.start;
+    });
+    std::sort(boundaries.begin(), boundaries.end());
+    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()),
+                     boundaries.end());
+  }
+
+  // A DWARF boundary may lie inside an instruction's encoded operands. PCs
+  // execute at opcode boundaries: rounding up preserves which instructions
+  // belong to a half-open source range without guessing an operand's new size.
+  BinaryLocation normalize(BinaryLocation address) const {
+    auto next = std::upper_bound(spans.begin(),
+                                 spans.end(),
+                                 address,
+                                 [](BinaryLocation value, const auto& span) {
+                                   return value < span.start;
+                                 });
+    if (next == spans.begin())
+      return address;
+    const auto& span = *std::prev(next);
+    if (address <= span.start || address >= span.end)
+      return address;
+    return *std::lower_bound(boundaries.begin(), boundaries.end(), address);
   }
 
   Expression* getStart(BinaryLocation addr) const {
@@ -436,6 +469,9 @@ struct AddrExprMap {
 
 private:
   void add(Expression* expr, const BinaryLocations::Span span) {
+    spans.push_back(span);
+    boundaries.push_back(span.start);
+    boundaries.push_back(span.end);
     assert(!startMap.contains(span.start));
     startMap[span.start] = expr;
     assert(!endMap.contains(span.end));
@@ -446,6 +482,7 @@ private:
            const BinaryLocations::DelimiterLocations& delimiter) {
     for (Index i = 0; i < delimiter.size(); i++) {
       if (delimiter[i] != 0) {
+        boundaries.push_back(delimiter[i]);
         assert(!delimiterMap.contains(delimiter[i]));
         delimiterMap[delimiter[i]] = DelimiterInfo{expr, i};
       }
@@ -460,21 +497,42 @@ private:
 // emitted.
 struct FuncAddrMap {
   std::unordered_map<BinaryLocation, Function*> startMap, endMap;
+  std::vector<Function*> prologues;
 
   // Construct the map from the binaryLocations loaded from the wasm.
   FuncAddrMap(const Module& wasm) {
     for (auto& func : wasm.functions) {
       startMap[func->funcLocation.start] = func.get();
       startMap[func->funcLocation.declarations] = func.get();
+      startMap[func->funcLocation.instructions] = func.get();
       endMap[func->funcLocation.end - 1] = func.get();
       endMap[func->funcLocation.end] = func.get();
+      if (func->funcLocation.instructions > func->funcLocation.start)
+        prologues.push_back(func.get());
     }
+    std::sort(prologues.begin(), prologues.end(), [](auto* a, auto* b) {
+      return a->funcLocation.start < b->funcLocation.start;
+    });
   }
 
   Function* getStart(BinaryLocation addr) const {
     auto iter = startMap.find(addr);
     if (iter != startMap.end()) {
       return iter->second;
+    }
+    // Producer low_pc values can point inside a multi-byte size LEB or the
+    // locals header. All such positions precede the first executable opcode.
+    auto next =
+      std::upper_bound(prologues.begin(),
+                       prologues.end(),
+                       addr,
+                       [](BinaryLocation address, auto* function) {
+                         return address < function->funcLocation.start;
+                       });
+    if (next != prologues.begin()) {
+      auto* function = *std::prev(next);
+      if (addr < function->funcLocation.instructions)
+        return function;
     }
     return nullptr;
   }
@@ -568,6 +626,10 @@ struct LocationUpdater {
           return newLocations.start;
         } else if (oldAddr == oldLocations.declarations) {
           return newLocations.declarations;
+        } else if (oldAddr == oldLocations.instructions) {
+          return newLocations.instructions;
+        } else if (oldAddr < oldLocations.instructions) {
+          return newLocations.instructions;
         } else {
           WASM_UNREACHABLE("invalid func start");
         }
@@ -631,21 +693,36 @@ struct LocationUpdater {
   // TODO: should we track the start and end of delimiters, even though they
   //       are just one byte?
   BinaryLocation getNewStart(BinaryLocation oldStart) const {
-    if (hasOldExprStart(oldStart)) {
-      return getNewExprStart(oldStart);
-    } else if (hasOldFuncStart(oldStart)) {
+    oldStart = normalizeAddress(oldStart);
+    if (hasOldFuncStart(oldStart)) {
       return getNewFuncStart(oldStart);
+    } else if (hasOldExprStart(oldStart)) {
+      return getNewExprStart(oldStart);
     } else if (hasOldDelimiter(oldStart)) {
       return getNewDelimiter(oldStart);
+    }
+    // A source scope can start on a structured expression's final `end`
+    // opcode. Expression spans record the position just after that byte.
+    if (hasOldExprEnd(oldStart + 1)) {
+      if (auto end = getNewExprEnd(oldStart + 1))
+        return end - 1;
+      return getNewExprStart(oldStart + 1);
     }
     return 0;
   }
 
   BinaryLocation getNewEnd(BinaryLocation oldEnd) const {
-    if (hasOldExprEnd(oldEnd)) {
-      return getNewExprEnd(oldEnd);
-    } else if (hasOldFuncEnd(oldEnd)) {
+    oldEnd = normalizeAddress(oldEnd);
+    if (hasOldExprStart(oldEnd)) {
+      if (auto start = getNewExprStart(oldEnd))
+        return start;
+    }
+    if (hasOldFuncStart(oldEnd) && !hasOldFuncEnd(oldEnd))
+      return getNewFuncStart(oldEnd);
+    if (hasOldFuncEnd(oldEnd)) {
       return getNewFuncEnd(oldEnd);
+    } else if (hasOldExprEnd(oldEnd)) {
+      return getNewExprEnd(oldEnd);
     } else if (hasOldDelimiter(oldEnd)) {
       return getNewDelimiter(oldEnd);
     }
@@ -654,6 +731,10 @@ struct LocationUpdater {
 
   BinaryLocation getNewDebugLineLocation(BinaryLocation old) const {
     return debugLineMap.at(old);
+  }
+
+  BinaryLocation normalizeAddress(BinaryLocation address) const {
+    return oldExprAddrMap.normalize(address);
   }
 
   // Given an offset in .debug_loc, get the old and new compile unit bases.
@@ -692,8 +773,8 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
     // Parse the original opcodes and emit new ones.
     LineState state(table, sequenceId);
     // All the addresses we need to write out.
-    std::vector<BinaryLocation> newAddrs;
-    std::unordered_map<BinaryLocation, LineState> newAddrInfo;
+    std::vector<uint64_t> newRows;
+    std::unordered_map<uint64_t, LineState> rowStates;
     // If the address was zeroed out, we must omit the entire range (we could
     // also leave it unchanged, so that the debugger ignores it based on the
     // initial zero; but it's easier and better to just not emit it at all).
@@ -708,12 +789,14 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           omittingRange = true;
         }
         if (omittingRange) {
+          if (state.endSequence)
+            sequenceId++;
           state = LineState(table, sequenceId);
           continue;
         }
         // An expression may not exist for this line table item, if we optimized
         // it away.
-        BinaryLocation oldAddr = state.addr;
+        BinaryLocation oldAddr = locationUpdater.normalizeAddress(state.addr);
         BinaryLocation newAddr = 0;
         if (locationUpdater.hasOldExprStart(oldAddr)) {
           newAddr = locationUpdater.getNewExprStart(oldAddr);
@@ -730,21 +813,20 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           newAddr = locationUpdater.getNewDelimiter(oldAddr);
         } else if (locationUpdater.hasOldExprEnd(oldAddr)) {
           newAddr = locationUpdater.getNewExprEnd(oldAddr);
+        } else {
+          newAddr = locationUpdater.getNewStart(oldAddr);
         }
         if (newAddr && state.needToEmit()) {
-          // LLVM sometimes emits the same address more than once. We should
-          // probably investigate that.
-          if (newAddrInfo.contains(newAddr)) {
-            continue;
-          }
-          newAddrs.push_back(newAddr);
-          newAddrInfo.emplace(newAddr, state);
-          auto& updatedState = newAddrInfo.at(newAddr);
+          // Deduplicate within a sequence, not across an adjacent end/start.
+          uint64_t key = (uint64_t(state.sequenceId) << 32) | newAddr;
+          auto [entry, inserted] = rowStates.insert_or_assign(key, state);
+          if (inserted)
+            newRows.push_back(key);
+          auto& updatedState = entry->second;
           // The only difference is the address TODO other stuff?
           updatedState.addr = newAddr;
-          // Reset relevant state.
-          state.resetAfterLine();
         }
+        state.resetAfterLine();
         if (opcode.Opcode == 0 &&
             opcode.SubOpcode == llvm::dwarf::DW_LNE_end_sequence) {
           sequenceId++;
@@ -757,27 +839,37 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
     }
     // Sort the new addresses (which may be substantially different from the
     // original layout after optimization).
-    std::sort(newAddrs.begin(), newAddrs.end());
+    std::sort(newRows.begin(), newRows.end(), [&](uint64_t a, uint64_t b) {
+      const auto& left = rowStates.at(a);
+      const auto& right = rowStates.at(b);
+      if (left.addr != right.addr)
+        return left.addr < right.addr;
+      if (left.endSequence != right.endSequence)
+        return left.endSequence;
+      return left.sequenceId < right.sequenceId;
+    });
     // Emit a new line table.
     {
       std::vector<llvm::DWARFYAML::LineTableOpcode> newOpcodes;
-      for (size_t i = 0; i < newAddrs.size(); i++) {
-        LineState state = newAddrInfo.at(newAddrs[i]);
+      for (size_t i = 0; i < newRows.size(); i++) {
+        LineState state = rowStates.at(newRows[i]);
         assert(state.needToEmit());
         LineState lastState(table, -1);
         if (i != 0) {
-          lastState = newAddrInfo.at(newAddrs[i - 1]);
+          lastState = rowStates.at(newRows[i - 1]);
           // If the last line is in another sequence, clear the old state, as
           // there is nothing to diff to.
-          if (lastState.sequenceId != state.sequenceId) {
+          if (lastState.sequenceId != state.sequenceId ||
+              lastState.endSequence) {
             lastState = LineState(table, -1);
           }
         }
+        lastState.resetAfterLine();
         // This line ends a sequence if there is no next line after it, or if
         // the next line is in a different sequence.
         bool endSequence =
-          i + 1 == newAddrs.size() ||
-          newAddrInfo.at(newAddrs[i + 1]).sequenceId != state.sequenceId;
+          state.endSequence || i + 1 == newRows.size() ||
+          rowStates.at(newRows[i + 1]).sequenceId != state.sequenceId;
         state.emitDiff(lastState, newOpcodes, table, endSequence);
       }
       table.Opcodes.swap(newOpcodes);
@@ -877,7 +969,12 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         return;
       }
       BinaryLocation oldValue = yamlValue.Value, newValue = 0;
-      bool isRelative = attrSpec.Form == llvm::dwarf::DW_FORM_data4;
+      if (isTombstone(oldLowPC) || isTombstone(newLowPC)) {
+        yamlValue.Value = uint64_t(0);
+        return;
+      }
+      bool isRelative = llvm::DWARFFormValue(attrSpec.Form)
+                          .isFormClass(llvm::DWARFFormValue::FC_Constant);
       if (isRelative) {
         oldValue += oldLowPC;
       }
@@ -885,16 +982,17 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           tag == llvm::dwarf::DW_TAG_inlined_subroutine ||
           tag == llvm::dwarf::DW_TAG_lexical_block ||
           tag == llvm::dwarf::DW_TAG_label) {
-        newValue = locationUpdater.getNewExprEnd(oldValue);
+        newValue = locationUpdater.getNewEnd(oldValue);
       } else if (tag == llvm::dwarf::DW_TAG_compile_unit ||
                  tag == llvm::dwarf::DW_TAG_subprogram) {
-        newValue = locationUpdater.getNewFuncEnd(oldValue);
+        newValue = locationUpdater.getNewEnd(oldValue);
       } else {
         Fatal() << "unknown tag with low_pc "
                 << llvm::dwarf::TagString(tag).str();
       }
       if (isRelative) {
-        newValue -= newLowPC;
+        // A removed end location must not turn into a huge unsigned length.
+        newValue = newValue >= newLowPC ? newValue - newLowPC : 0;
       }
       yamlValue.Value = newValue;
     });
@@ -940,6 +1038,18 @@ static void updateCompileUnits(const BinaryenDWARFInfo& info,
 
 static void updateRanges(llvm::DWARFYAML::Data& yaml,
                          const LocationUpdater& locationUpdater) {
+  for (auto& set : yaml.ARanges) {
+    std::erase_if(set.Descriptors, [&](auto& range) {
+      auto start = locationUpdater.getNewStart(range.Address);
+      auto end = locationUpdater.getNewEnd(range.Address + range.Length);
+      if (isTombstone(start) || isTombstone(end) || end <= start) {
+        return true;
+      }
+      range.Address = start;
+      range.Length = end - start;
+      return false;
+    });
+  }
   // In each range section, try to update the start and end. If we no longer
   // have something to map them to, we must skip that part.
   size_t skip = 0;
@@ -955,7 +1065,9 @@ static void updateRanges(llvm::DWARFYAML::Data& yaml,
       newEnd = oldEnd;
     } else {
       // This was a valid entry; update it.
-      newStart = locationUpdater.getNewStart(oldStart);
+      newStart = locationUpdater.hasOldFuncEndOpcode(oldStart)
+                   ? locationUpdater.getNewFuncEnd(oldStart)
+                   : locationUpdater.getNewStart(oldStart);
       newEnd = locationUpdater.getNewEnd(oldEnd);
       if (isTombstone(newStart) || isTombstone(newEnd)) {
         // This part of the range no longer has a mapping, so we must skip it.
@@ -1083,6 +1195,213 @@ static void updateLoc(llvm::DWARFYAML::Data& yaml,
   }
 }
 
+// Re-encode references by target identity rather than repeatedly translating
+// already-updated numeric offsets. Variable-length references can themselves
+// change the layout, so start them at their minimum width and grow to a
+// fixpoint.
+class DebugInfoReferences : public llvm::DWARFYAML::Visitor {
+  using Unit = llvm::DWARFYAML::Unit;
+  using Entry = llvm::DWARFYAML::Entry;
+  using Value = llvm::DWARFYAML::FormValue;
+  using Attribute = llvm::DWARFYAML::AttributeAbbrev;
+
+  struct Reference {
+    Value* value;
+    Attribute* attribute;
+    Entry* target;
+    Unit* unit;
+    bool relative;
+  };
+
+  std::unordered_map<uint64_t, Entry*> entries;
+  std::unordered_map<uint64_t, Unit*> units;
+  std::vector<Reference> references;
+  Unit* currentUnit = nullptr;
+  bool unsupportedExpression = false;
+  bool indirectForm = false;
+
+  Entry* findEntry(uint64_t offset) {
+    auto iter = entries.find(offset);
+    if (iter == entries.end()) {
+      Fatal() << "DWARF reference has no DIE at offset " << offset;
+    }
+    return iter->second;
+  }
+
+  Unit* findUnit(uint64_t offset) {
+    auto iter = units.find(offset);
+    if (iter == units.end()) {
+      Fatal() << "DWARF index has no compile unit at offset " << offset;
+    }
+    return iter->second;
+  }
+
+  void checkExpression(llvm::StringRef bytes, Unit& unit) {
+    llvm::DWARFExpression expression(
+      llvm::DataExtractor(bytes, DebugInfo.IsLittleEndian, unit.AddrSize),
+      unit.Version,
+      unit.AddrSize);
+    for (auto& operation : expression) {
+      if (operation.isError()) {
+        unsupportedExpression = true;
+        break;
+      }
+      switch (operation.getCode()) {
+        case llvm::dwarf::DW_OP_call2:
+        case llvm::dwarf::DW_OP_call4:
+        case llvm::dwarf::DW_OP_call_ref:
+        case llvm::dwarf::DW_OP_convert:
+          // These operands are DIE offsets, not ordinary numeric constants.
+          unsupportedExpression = true;
+          break;
+      }
+    }
+  }
+
+  void onStartCompileUnit(Unit& unit) override { currentUnit = &unit; }
+
+  void onForm(Attribute& attribute, Value& value) override {
+    using namespace llvm::dwarf;
+    if (attribute.Form == DW_FORM_indirect) {
+      indirectForm = true;
+    }
+    if (!value.BlockData.empty() &&
+        (attribute.Form == DW_FORM_exprloc ||
+         llvm::DWARFAttribute::mayHaveLocationDescription(
+           attribute.Attribute))) {
+      checkExpression(llvm::StringRef((const char*)value.BlockData.data(),
+                                      value.BlockData.size()),
+                      *currentUnit);
+    }
+    // A growing constant must not be truncated by a narrow fixed-width form.
+    if (attribute.Attribute == DW_AT_high_pc &&
+        ((attribute.Form == DW_FORM_data1 && value.Value > UINT8_MAX) ||
+         (attribute.Form == DW_FORM_data2 && value.Value > UINT16_MAX) ||
+         (attribute.Form == DW_FORM_data4 && value.Value > UINT32_MAX))) {
+      attribute.Form = DW_FORM_data8;
+    }
+    bool relative;
+    switch (attribute.Form) {
+      case DW_FORM_ref1:
+      case DW_FORM_ref2:
+      case DW_FORM_ref4:
+      case DW_FORM_ref8:
+      case DW_FORM_ref_udata:
+        relative = true;
+        break;
+      case DW_FORM_ref_addr:
+        relative = false;
+        break;
+      default:
+        return;
+    }
+    if (uint64_t(value.Value) == 0) {
+      return;
+    }
+    uint64_t offset = value.Value;
+    if (relative) {
+      offset += currentUnit->Offset;
+    }
+    references.push_back(
+      {&value, &attribute, findEntry(offset), currentUnit, relative});
+    if (attribute.Form == DW_FORM_ref_udata) {
+      value.Value = 0;
+    }
+  }
+
+public:
+  DebugInfoReferences(llvm::DWARFYAML::Data& data)
+    : llvm::DWARFYAML::Visitor(data) {
+    for (auto& unit : data.CompileUnits) {
+      units.emplace(unit.Offset, &unit);
+      for (auto& entry : unit.Entries) {
+        entries.emplace(entry.Offset, &entry);
+      }
+    }
+  }
+
+  void relocate(Module& wasm) {
+    traverseDebugInfo();
+    bool changed;
+    do {
+      llvm::DWARFYAML::ComputeDebugInfoLayout(DebugInfo);
+      changed = false;
+      for (auto& reference : references) {
+        uint64_t offset = reference.target->Offset;
+        if (reference.relative) {
+          offset -= reference.unit->Offset;
+        }
+        changed |= reference.value->Value != offset;
+        reference.value->Value = offset;
+        auto& form = reference.attribute->Form;
+        if ((form == llvm::dwarf::DW_FORM_ref1 && offset > UINT8_MAX) ||
+            (form == llvm::dwarf::DW_FORM_ref2 && offset > UINT16_MAX) ||
+            (form == llvm::dwarf::DW_FORM_ref4 && offset > UINT32_MAX)) {
+          form = llvm::dwarf::DW_FORM_ref8;
+          changed = true;
+        }
+      }
+    } while (changed);
+
+    bool moved = false;
+    for (auto& [offset, entry] : entries) {
+      moved |= offset != entry->Offset;
+    }
+    if (moved) {
+      if (!DebugInfo.CompileUnits.empty()) {
+        for (auto& location : DebugInfo.Locs) {
+          checkExpression(llvm::StringRef((const char*)location.Location.data(),
+                                          location.Location.size()),
+                          DebugInfo.CompileUnits.front());
+        }
+      }
+      if (indirectForm || unsupportedExpression) {
+        Fatal() << "relocating indirect DWARF forms or DIE references inside "
+                   "DWARF expressions is not supported";
+      }
+      for (auto& section : wasm.customSections) {
+        if (section.name == ".debug_names" || section.name == ".debug_types") {
+          Fatal() << "relocating DIE offsets in " << section.name
+                  << " is not supported";
+        }
+      }
+    }
+
+    for (auto& range : DebugInfo.ARanges) {
+      auto offset = findUnit(range.CuOffset)->Offset;
+      if (offset > UINT32_MAX) {
+        Fatal() << "DWARF aranges CU offset overflow";
+      }
+      range.CuOffset = offset;
+    }
+    for (auto* contributions : {&DebugInfo.PubNames,
+                                &DebugInfo.PubTypes,
+                                &DebugInfo.GNUPubNames,
+                                &DebugInfo.GNUPubTypes}) {
+      for (auto& contribution : *contributions) {
+        auto* section = &contribution;
+        auto oldUnitOffset = section->UnitOffset;
+        auto* unit = findUnit(oldUnitOffset);
+        for (auto& entry : section->Entries) {
+          auto offset =
+            findEntry(oldUnitOffset + entry.DieOffset)->Offset - unit->Offset;
+          if (offset > UINT32_MAX) {
+            Fatal() << "DWARF pubnames DIE offset overflow";
+          }
+          entry.DieOffset = offset;
+        }
+        auto size =
+          unit->Length.getLength() + (unit->Length.isDWARF64() ? 12 : 4);
+        if (unit->Offset > UINT32_MAX || size > UINT32_MAX) {
+          Fatal() << "DWARF pubnames CU offset overflow";
+        }
+        section->UnitOffset = unit->Offset;
+        section->UnitSize = size;
+      }
+    }
+  }
+};
+
 void writeDWARFSections(Module& wasm, const BinaryLocations& newLocations) {
   BinaryenDWARFInfo info(wasm);
 
@@ -1102,6 +1421,9 @@ void writeDWARFSections(Module& wasm, const BinaryLocations& newLocations) {
   updateRanges(data, locationUpdater);
 
   updateLoc(data, locationUpdater);
+
+  DebugInfoReferences references(data);
+  references.relocate(wasm);
 
   // Convert to binary sections.
   auto newSections =

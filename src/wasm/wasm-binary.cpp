@@ -188,6 +188,7 @@ void WasmBinaryWriter::finishSection(int32_t start) {
       locations.start -= totalAdjustment;
       locations.declarations -= totalAdjustment;
       locations.end -= totalAdjustment;
+      locations.instructions -= totalAdjustment;
     }
     for (auto& [_, locations] : binaryLocations.delimiters) {
       for (auto& item : locations) {
@@ -532,6 +533,7 @@ void WasmBinaryWriter::writeFunctions() {
     size_t sourceMapLocationsSizeAtFunctionStart = sourceMapLocations.size();
     size_t sizePos = writeU32LEBPlaceholder();
     size_t start = o.size();
+    BinaryLocation instructions = 0;
     // Emit Stack IR if present.
     StackIR* stackIR = nullptr;
     if (moduleStackIR) {
@@ -540,12 +542,14 @@ void WasmBinaryWriter::writeFunctions() {
     if (stackIR) {
       StackIRToBinaryWriter writer(*this, o, func, *stackIR, sourceMap, DWARF);
       writer.write();
+      instructions = writer.getInstructionStart();
       if (debugInfo) {
         funcMappedLocals[func->name] = std::move(writer.getMappedLocals());
       }
     } else {
       BinaryenIRToBinaryWriter writer(*this, o, func, sourceMap, DWARF);
       writer.write();
+      instructions = writer.getInstructionStart();
       if (debugInfo) {
         funcMappedLocals[func->name] = std::move(writer.getMappedLocals());
       }
@@ -591,7 +595,8 @@ void WasmBinaryWriter::writeFunctions() {
       binaryLocations.functions[func] = BinaryLocations::FunctionLocations{
         BinaryLocation(sizePos),
         BinaryLocation(start - adjustmentForLEBShrinking),
-        BinaryLocation(o.size())};
+        BinaryLocation(o.size()),
+        BinaryLocation(instructions - adjustmentForLEBShrinking)};
     }
     tableOfContents.functionBodies.emplace_back(
       func->name, sizePos + sizeFieldSize, size);
@@ -3451,6 +3456,9 @@ void WasmBinaryReader::readFunctions() {
     func->prologLocation = sourceMapReader.readDebugLocationAt(pos);
 
     readVars();
+    if (needCodeLocations) {
+      func->funcLocation.instructions = pos - codeSectionLocation;
+    }
     setLocalNames(*func, numFuncImports + i);
     {
       // Process the function body. Even if we are skipping function bodies we

@@ -118,11 +118,14 @@ struct FormValue {
 };
 
 struct Entry {
+  // Binaryen uses section offsets to relocate references after changing DIE sizes.
+  uint64_t Offset = 0;
   llvm::yaml::Hex32 AbbrCode;
   std::vector<FormValue> Values;
 };
 
 struct Unit {
+  uint64_t Offset = 0;
   InitialLength Length;
   uint16_t Version;
   llvm::dwarf::UnitType Type; // Added in DWARF 5
@@ -174,11 +177,11 @@ struct Data {
   std::vector<ARange> ARanges;
   std::vector<Range> Ranges; // XXX BINARYEN
   std::vector<Loc> Locs; // XXX BINARYEN
-  PubSection PubNames;
-  PubSection PubTypes;
+  std::vector<PubSection> PubNames;
+  std::vector<PubSection> PubTypes;
 
-  PubSection GNUPubNames;
-  PubSection GNUPubTypes;
+  std::vector<PubSection> GNUPubNames;
+  std::vector<PubSection> GNUPubTypes;
 
   std::vector<Unit> CompileUnits;
 
@@ -197,6 +200,7 @@ LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::ARange)
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::Range) // XXX BINARYEN
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::Loc) // XXX BINARYEN
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::PubEntry)
+LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::PubSection)
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::Unit)
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::FormValue)
 LLVM_YAML_IS_SEQUENCE_VECTOR(llvm::DWARFYAML::Entry)

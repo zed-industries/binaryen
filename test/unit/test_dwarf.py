@@ -13,6 +13,7 @@ class DWARFTest(utils.BinaryenTestCase):
         # Discriminators use ULEB128, not the target's address width. Keep
         # following opcodes adjacent so an over-read corrupts observable rows.
         for discriminator, encoded in [(2, b'\x02'),
+                                       (7, b'\x07'),
                                        (128, b'\x80\x01'),
                                        (16384, b'\x80\x80\x01')]:
             with self.subTest(discriminator=discriminator):

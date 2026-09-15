@@ -98,6 +98,17 @@ void DWARFYAML::EmitDebugAbbrev(raw_ostream &OS, const DWARFYAML::Data &DI) {
 void DWARFYAML::EmitDebugAranges(raw_ostream &OS, const DWARFYAML::Data &DI) {
   for (auto Range : DI.ARanges) {
     auto HeaderStart = OS.tell();
+    auto LengthSize = Range.Length.isDWARF64() ? 12u : 4u;
+    auto TupleSize = Range.AddrSize * 2;
+    auto Size = alignTo(LengthSize + 8, TupleSize) - LengthSize +
+                TupleSize * (Range.Descriptors.size() + 1);
+    if (Range.Length.isDWARF64())
+      Range.Length.TotalLength64 = Size;
+    else {
+      if (Size >= UINT32_MAX)
+        report_fatal_error("DWARF aranges contribution is too large");
+      Range.Length.TotalLength = Size;
+    }
     writeInitialLength(Range.Length, OS, DI.IsLittleEndian);
     writeInteger((uint16_t)Range.Version, OS, DI.IsLittleEndian);
     writeInteger((uint32_t)Range.CuOffset, OS, DI.IsLittleEndian);
@@ -153,17 +164,25 @@ void DWARFYAML::EmitDebugLoc(raw_ostream &OS, const DWARFYAML::Data &DI) {
 void DWARFYAML::EmitPubSection(raw_ostream &OS,
                                const DWARFYAML::PubSection &Sect,
                                bool IsLittleEndian) {
-  writeInitialLength(Sect.Length, OS, IsLittleEndian);
+  uint64_t Size = 10 + 4; // Header and zero DIE terminator, excluding length.
+  for (const auto &Entry : Sect.Entries)
+    Size += 4 + (Sect.IsGNUStyle ? 1 : 0) + Entry.Name.size() + 1;
+  if (Size >= UINT32_MAX)
+    report_fatal_error("DWARF public index exceeds its offset capacity");
+  DWARFYAML::InitialLength Length;
+  Length.setLength(Size);
+  writeInitialLength(Length, OS, IsLittleEndian);
   writeInteger((uint16_t)Sect.Version, OS, IsLittleEndian);
   writeInteger((uint32_t)Sect.UnitOffset, OS, IsLittleEndian);
   writeInteger((uint32_t)Sect.UnitSize, OS, IsLittleEndian);
   for (auto Entry : Sect.Entries) {
     writeInteger((uint32_t)Entry.DieOffset, OS, IsLittleEndian);
     if (Sect.IsGNUStyle)
-      writeInteger((uint32_t)Entry.Descriptor, OS, IsLittleEndian);
+      writeInteger((uint8_t)Entry.Descriptor, OS, IsLittleEndian);
     OS.write(Entry.Name.data(), Entry.Name.size());
     OS.write('\0');
   }
+  writeInteger(uint32_t(0), OS, IsLittleEndian);
 }
 
 namespace {
@@ -397,18 +416,31 @@ EmitDebugSectionImpl(const DWARFYAML::Data &DI, EmitFuncType EmitFunc,
 namespace {
 class DIEFixupVisitor : public DWARFYAML::Visitor {
   uint64_t Length;
+  uint64_t Offset = 0;
 
 public:
   DIEFixupVisitor(DWARFYAML::Data &DI) : DWARFYAML::Visitor(DI){};
 
 private:
-  virtual void onStartCompileUnit(DWARFYAML::Unit &CU) { Length = 7; }
+  virtual void onStartCompileUnit(DWARFYAML::Unit &CU) {
+    CU.Offset = Offset;
+    Length = 2 + (CU.Length.isDWARF64() ? 8 : 4) + 1 +
+             (CU.Version >= 5 ? 1 : 0);
+  }
 
   virtual void onEndCompileUnit(DWARFYAML::Unit &CU) {
-    CU.Length.setLength(Length);
+    if (CU.Length.isDWARF64())
+      CU.Length.TotalLength64 = Length;
+    else {
+      if (Length >= UINT32_MAX)
+        llvm_unreachable("DWARF32 compile unit exceeds its offset capacity");
+      CU.Length.TotalLength = Length;
+    }
+    Offset += Length + (CU.Length.isDWARF64() ? 12 : 4);
   }
 
   virtual void onStartDIE(DWARFYAML::Unit &CU, DWARFYAML::Entry &DIE) {
+    DIE.Offset = CU.Offset + (CU.Length.isDWARF64() ? 12 : 4) + Length;
     Length += getULEB128Size(DIE.AbbrCode);
   }
 
@@ -434,6 +466,11 @@ private:
   }
 };
 } // namespace
+
+void DWARFYAML::ComputeDebugInfoLayout(DWARFYAML::Data &DI) {
+  DIEFixupVisitor Visitor(DI);
+  Visitor.traverseDebugInfo();
+}
 
 Expected<StringMap<std::unique_ptr<MemoryBuffer>>>
 DWARFYAML::EmitDebugSections(StringRef YAMLString, bool ApplyFixups,
@@ -476,6 +513,21 @@ EmitDebugSections(llvm::DWARFYAML::Data &DI, bool ApplyFixups) {
   }
 
   StringMap<std::unique_ptr<MemoryBuffer>> DebugSections;
+  auto EmitPublicIndex = [&](const std::vector<PubSection> &Contributions,
+                             StringRef Name) {
+    if (Contributions.empty())
+      return;
+    std::string Data;
+    raw_string_ostream Stream(Data);
+    for (const auto &Section : Contributions)
+      EmitPubSection(Stream, Section, DI.IsLittleEndian);
+    Stream.flush();
+    DebugSections[Name] = MemoryBuffer::getMemBufferCopy(Data);
+  };
+  EmitPublicIndex(DI.PubNames, "debug_pubnames");
+  EmitPublicIndex(DI.PubTypes, "debug_pubtypes");
+  EmitPublicIndex(DI.GNUPubNames, "debug_gnu_pubnames");
+  EmitPublicIndex(DI.GNUPubTypes, "debug_gnu_pubtypes");
   EmitDebugSectionImpl(DI, &DWARFYAML::EmitDebugInfo, "debug_info",
                        DebugSections);
   EmitDebugSectionImpl(DI, &DWARFYAML::EmitDebugLine, "debug_line",

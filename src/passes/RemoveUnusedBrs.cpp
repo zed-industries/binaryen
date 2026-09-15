@@ -1497,6 +1497,17 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
       //   )
       // This is beneficial as the block will likely go away in the binary
       // format (the if arm is an implicit block), and the drop is removed.
+      void preserveBranchLocation(Break* branch, If* replacement) {
+        // The removed br_if becomes the new if's control-flow entry. Retain
+        // its byte-location identity for DWARF line and inline-range updates.
+        auto& locations = getFunction()->expressionLocations;
+        auto location = locations.extract(branch);
+        if (!location.empty()) {
+          location.key() = replacement;
+          locations.insert(std::move(location));
+        }
+      }
+
       void restructureIf(Block* curr) {
         auto& list = curr->list;
         // We should be called only on potentially-interesting lists.
@@ -1522,6 +1533,7 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
                 assert(!br->value);
                 auto* iff = builder.makeIf(
                   builder.makeUnary(EqZInt32, br->condition), curr);
+                preserveBranchLocation(br, iff);
                 replaceCurrent(iff);
                 BranchHints::copyFlippedTo(br, iff, getFunction());
                 ExpressionManipulator::nop(br);
@@ -1537,6 +1549,7 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
                         passOptions, *getModule(), br->condition, br->value)) {
                     ExpressionManipulator::nop(list[0]);
                     auto* iff = builder.makeIf(br->condition, br->value, curr);
+                    preserveBranchLocation(br, iff);
                     BranchHints::copyTo(br, iff, getFunction());
                     replaceCurrent(iff);
                   }

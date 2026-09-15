@@ -3262,6 +3262,7 @@ void BinaryInstWriter::mapLocalsAndEmitHeader() {
       scratchLocals[type] = mappedIndex;
       mappedIndex += count;
     }
+    instructionStart = o.size();
     return;
   }
 
@@ -3325,6 +3326,7 @@ void BinaryInstWriter::mapLocalsAndEmitHeader() {
     o << U32LEB(numLocalsByType[localType]);
     parent.writeType(localType);
   }
+  instructionStart = o.size();
 }
 
 void BinaryInstWriter::noteLocalType(Type type, Index count) {

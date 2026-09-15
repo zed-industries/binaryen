@@ -2343,6 +2343,8 @@ struct BinaryLocations {
     BinaryLocation declarations = 0;
     // The end, which is one past the final "end" instruction byte.
     BinaryLocation end = 0;
+    // wasm-bindgen may use the first instruction, after locals, as low_pc.
+    BinaryLocation instructions = 0;
   };
 
   std::unordered_map<Function*, FunctionLocations> functions;

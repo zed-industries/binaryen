@@ -128,6 +128,7 @@ public:
   void mapLocalsAndEmitHeader();
 
   MappedLocals mappedLocals;
+  BinaryLocation instructionStart = 0;
 
 private:
   void emitMemoryAccess(size_t alignment,
@@ -565,6 +566,7 @@ public:
   }
 
   MappedLocals& getMappedLocals() { return writer.mappedLocals; }
+  BinaryLocation getInstructionStart() { return writer.instructionStart; }
 
 private:
   WasmBinaryWriter& parent;
@@ -607,6 +609,7 @@ public:
   void write();
 
   MappedLocals& getMappedLocals() { return writer.mappedLocals; }
+  BinaryLocation getInstructionStart() { return writer.instructionStart; }
 
 private:
   WasmBinaryWriter& parent;
