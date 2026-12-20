@@ -2437,7 +2437,8 @@ void BinaryInstWriter::visitTryTable(TryTable* curr) {
 
 void BinaryInstWriter::emitCatch(Try* curr, Index i) {
   if (func) {
-    parent.trackExpressionDelimiter(curr, func, i);
+    parent.trackExpressionDelimiter(
+      curr, func, BinaryLocations::taggedCatch(i));
   }
   o << static_cast<int8_t>(BinaryConsts::Catch_Legacy)
     << U32LEB(parent.getTagIndex(curr->catchTags[i]));
@@ -2445,8 +2446,7 @@ void BinaryInstWriter::emitCatch(Try* curr, Index i) {
 
 void BinaryInstWriter::emitCatchAll(Try* curr) {
   if (func) {
-    // The reader numbers catch_all immediately after the tagged catches.
-    parent.trackExpressionDelimiter(curr, func, curr->catchTags.size());
+    parent.trackExpressionDelimiter(curr, func, BinaryLocations::CatchAll);
   }
   o << static_cast<int8_t>(BinaryConsts::CatchAll_Legacy);
 }

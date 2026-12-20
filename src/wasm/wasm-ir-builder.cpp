@@ -1027,7 +1027,8 @@ Result<> IRBuilder::visitCatch(Name tag) {
 
   if (binaryPos && func) {
     auto& delimiterLocs = func->delimiterLocations[tryy];
-    delimiterLocs[delimiterLocs.size()] = lastBinaryPos - codeSectionOffset;
+    delimiterLocs[BinaryLocations::taggedCatch(index)] =
+      lastBinaryPos - codeSectionOffset;
     if (wasTry) {
       func->expressionLocations[tryy].start =
         scope.startPos - codeSectionOffset;
@@ -1069,7 +1070,8 @@ Result<> IRBuilder::visitCatchAll() {
 
   if (binaryPos && func) {
     auto& delimiterLocs = func->delimiterLocations[tryy];
-    delimiterLocs[delimiterLocs.size()] = lastBinaryPos - codeSectionOffset;
+    delimiterLocs[BinaryLocations::CatchAll] =
+      lastBinaryPos - codeSectionOffset;
     if (wasTry) {
       func->expressionLocations[tryy].start =
         scope.startPos - codeSectionOffset;

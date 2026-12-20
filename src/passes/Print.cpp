@@ -3083,7 +3083,7 @@ void PrintSExpression::visitTry(Try* curr) {
   o << "\n";
   for (size_t i = 0; i < curr->catchTags.size(); i++) {
     doIndent(o, indent);
-    printDebugDelimiterLocation(curr, i);
+    printDebugDelimiterLocation(curr, BinaryLocations::taggedCatch(i));
     o << '(';
     printMedium(o, "catch ");
     curr->catchTags[i].print(o);
@@ -3094,7 +3094,7 @@ void PrintSExpression::visitTry(Try* curr) {
   }
   if (curr->hasCatchAll()) {
     doIndent(o, indent);
-    printDebugDelimiterLocation(curr, curr->catchTags.size());
+    printDebugDelimiterLocation(curr, BinaryLocations::CatchAll);
     o << '(';
     printMedium(o, "catch_all");
     incIndent();

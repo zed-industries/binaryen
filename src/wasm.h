@@ -2328,13 +2328,14 @@ struct BinaryLocations {
   // control flow, have, like 'end' for loop and block. We keep these in a
   // separate map because they are rare and we optimize for the storage space
   // for the common type of instruction which just needs a Span.
-  // For "else" (from an if) we use index 0, and for catch (from a try) we use
-  // indexes 0 and above.
+  // Give catch_all a fixed slot independent of how many tagged catches
+  // survive optimization. An if and a try never share a delimiter vector.
   // We use automatic zero-initialization here because that indicates a "null"
   // debug value, indicating the information is not present.
   using DelimiterLocations = ZeroInitSmallVector<BinaryLocation, 1>;
 
-  enum DelimiterId : size_t { Else = 0, Invalid = size_t(-1) };
+  enum DelimiterId : size_t { Else = 0, CatchAll = 0, Invalid = size_t(-1) };
+  static constexpr size_t taggedCatch(size_t index) { return index + 1; }
 
   std::unordered_map<Expression*, DelimiterLocations> delimiters;
 
