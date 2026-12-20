@@ -231,12 +231,12 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
       NewUnit.AbbrOffset = Abbreviations->getOffset();
     }
     NewUnit.AddrSize = CU->getAddressByteSize();
+    auto EntryData = CU->getDebugInfoExtractor();
     auto DIEs = CU->dies();
     NewUnit.Entries.reserve(DIEs.end() - DIEs.begin());
     for (const auto &DIE : DIEs) {
       DWARFYAML::Entry NewEntry;
       NewEntry.Offset = DIE.getOffset();
-      DataExtractor EntryData = CU->getDebugInfoExtractor();
       uint64_t offset = DIE.getOffset();
 
       assert(EntryData.isValidOffset(offset) && "Invalid DIE Offset");
@@ -251,18 +251,23 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
         for (const auto &AttrSpec : AbbrevDecl->attributes()) {
           DWARFYAML::FormValue NewValue;
           NewValue.Value = 0xDEADBEEFDEADBEEF;
-          DWARFDie DIEWrapper(CU.get(), &DIE);
-          auto FormValue = DIEWrapper.find(AttrSpec.Attr);
-          if (!FormValue)
+          // We visit every attribute in abbreviation order. Looking up each
+          // by name would repeatedly decode the preceding variable-size forms.
+          DWARFFormValue FormValue(AttrSpec.Form);
+          if (AttrSpec.isImplicitConst())
+            FormValue = DWARFFormValue::createFromSValue(
+                AttrSpec.Form, AttrSpec.getImplicitConstValue());
+          else if (!FormValue.extractValue(EntryData, &offset,
+                                           CU->getFormParams(), CU.get()))
             return;
-          auto Form = FormValue.getValue().getForm();
+          auto Form = FormValue.getForm();
           bool indirect = false;
           do {
             indirect = false;
             switch (Form) {
             case dwarf::DW_FORM_addr:
             case dwarf::DW_FORM_GNU_addr_index:
-              if (auto Val = FormValue.getValue().getAsAddress())
+              if (auto Val = FormValue.getAsAddress())
                 NewValue.Value = Val.getValue();
               break;
             case dwarf::DW_FORM_ref_addr:
@@ -272,7 +277,7 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
             case dwarf::DW_FORM_ref8:
             case dwarf::DW_FORM_ref_udata:
             case dwarf::DW_FORM_ref_sig8:
-              if (auto Val = FormValue.getValue().getAsReferenceUVal())
+              if (auto Val = FormValue.getAsReferenceUVal())
                 NewValue.Value = Val.getValue();
               break;
             case dwarf::DW_FORM_exprloc:
@@ -280,7 +285,7 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
             case dwarf::DW_FORM_block1:
             case dwarf::DW_FORM_block2:
             case dwarf::DW_FORM_block4:
-              if (auto Val = FormValue.getValue().getAsBlock()) {
+              if (auto Val = FormValue.getAsBlock()) {
                 auto BlockData = Val.getValue();
                 std::copy(BlockData.begin(), BlockData.end(),
                           std::back_inserter(NewValue.BlockData));
@@ -295,22 +300,22 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
             case dwarf::DW_FORM_udata:
             case dwarf::DW_FORM_ref_sup4:
             case dwarf::DW_FORM_ref_sup8:
-              if (auto Val = FormValue.getValue().getAsUnsignedConstant())
+              if (auto Val = FormValue.getAsUnsignedConstant())
                 NewValue.Value = Val.getValue();
               break;
             // XXX BINARYEN: sdata is signed, and FormValue won't return it as
             //               unsigned (it returns an empty value).
             case dwarf::DW_FORM_sdata:
-              if (auto Val = FormValue.getValue().getAsSignedConstant())
+              if (auto Val = FormValue.getAsSignedConstant())
                 NewValue.Value = Val.getValue();
               break;
             case dwarf::DW_FORM_string:
-              if (auto Val = FormValue.getValue().getAsCString())
+              if (auto Val = FormValue.getAsCString())
                 NewValue.CStr = Val.getValue();
               break;
             case dwarf::DW_FORM_indirect:
               indirect = true;
-              if (auto Val = FormValue.getValue().getAsUnsignedConstant()) {
+              if (auto Val = FormValue.getAsUnsignedConstant()) {
                 NewValue.Value = Val.getValue();
                 NewEntry.Values.push_back(NewValue);
                 Form = static_cast<dwarf::Form>(Val.getValue());
@@ -324,7 +329,7 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
             case dwarf::DW_FORM_strp_sup:
             case dwarf::DW_FORM_GNU_str_index:
             case dwarf::DW_FORM_strx:
-              if (auto Val = FormValue.getValue().getAsCStringOffset())
+              if (auto Val = FormValue.getAsCStringOffset())
                 NewValue.Value = Val.getValue();
               break;
             case dwarf::DW_FORM_flag_present:
