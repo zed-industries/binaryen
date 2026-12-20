@@ -19,6 +19,10 @@
 #include <fstream>
 #include <optional>
 
+#ifdef BUILD_LLVM_DWARF
+#include "llvm/ADT/DenseMap.h"
+#endif
+
 #include "ir/memory-utils.h"
 #include "ir/module-utils.h"
 #include "ir/names.h"
@@ -38,6 +42,26 @@
 #define DEBUG_TYPE "binary"
 
 namespace wasm {
+
+struct BinaryLocations::ExpressionMap {
+  // DWARF tracks every instruction, so avoid a node allocation per span.
+#ifdef BUILD_LLVM_DWARF
+  llvm::DenseMap<Expression*, Span> spans;
+#else
+  std::unordered_map<Expression*, Span> spans;
+#endif
+};
+
+BinaryLocations::BinaryLocations()
+  : expressions(std::make_unique<ExpressionMap>()) {}
+BinaryLocations::~BinaryLocations() = default;
+
+const BinaryLocations::Span*
+BinaryLocations::findExpression(Expression* expr) const {
+  const auto& spans = expressions->spans;
+  auto it = spans.find(expr);
+  return it == spans.end() ? nullptr : &it->second;
+}
 
 void WasmBinaryWriter::prepare() {
   // Collect function types and their frequencies. Collect information in each
@@ -501,7 +525,7 @@ void WasmBinaryWriter::writeFunctions() {
     for (auto& func : wasm->functions) {
       count += func->expressionLocations.size();
     }
-    binaryLocations.expressions.reserve(count);
+    binaryLocations.expressions->spans.reserve(count);
   }
   ModuleUtils::iterDefinedFunctions(*wasm, [&](Function* func) {
     assert(binaryLocationTrackedExpressionsForFunc.empty());
@@ -551,7 +575,7 @@ void WasmBinaryWriter::writeFunctions() {
         }
       }
       for (auto* curr : binaryLocationTrackedExpressionsForFunc) {
-        auto& span = binaryLocations.expressions[curr];
+        auto& span = binaryLocations.expressions->spans[curr];
         span.start -= adjustmentForLEBShrinking;
         span.end -= adjustmentForLEBShrinking;
       }
@@ -1716,7 +1740,7 @@ void WasmBinaryWriter::trackExpressionStart(Expression* curr, Function* func) {
   // location goes in the custom section.
   if (func && (!func->expressionLocations.empty() ||
                func->codeAnnotations.contains(curr))) {
-    binaryLocations.expressions[curr] =
+    binaryLocations.expressions->spans[curr] =
       BinaryLocations::Span{BinaryLocation(o.size() - codeSectionBodyStart), 0};
     binaryLocationTrackedExpressionsForFunc.push_back(curr);
   }
@@ -1726,8 +1750,10 @@ void WasmBinaryWriter::trackExpressionEnd(Expression* curr, Function* func) {
   // TODO: If we need to track the end of annotated code locations, we need to
   //       enable that here.
   if (func && !func->expressionLocations.empty()) {
-    auto& span = binaryLocations.expressions.at(curr);
-    span.end = o.size() - codeSectionBodyStart;
+    auto& spans = binaryLocations.expressions->spans;
+    auto it = spans.find(curr);
+    assert(it != spans.end());
+    it->second.end = o.size() - codeSectionBodyStart;
   }
 }
 
@@ -1797,13 +1823,13 @@ std::optional<BufferWithRandomAccess> WasmBinaryWriter::writeExpressionHints(
 
     for (auto& [expr, annotation] : func->codeAnnotations) {
       if (has(annotation)) {
-        auto exprIter = binaryLocations.expressions.find(expr);
-        if (exprIter == binaryLocations.expressions.end()) {
+        auto* span = binaryLocations.findExpression(expr);
+        if (!span) {
           // No expression exists for this annotation - perhaps optimizations
           // removed it.
           continue;
         }
-        auto exprOffset = exprIter->second.start;
+        auto exprOffset = span->start;
 
         if (!funcDeclarationsOffset) {
           auto funcIter = binaryLocations.functions.find(func.get());

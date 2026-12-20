@@ -2315,11 +2315,14 @@ struct BinaryLocations {
     BinaryLocation start = 0, end = 0;
   };
 
-  // Track the range of addresses an expressions appears at. This is the
-  // contiguous range that all instructions have - control flow instructions
-  // have additional opcodes later (like an end for a block or loop), see
-  // just after this.
-  std::unordered_map<Expression*, Span> expressions;
+  // Keep the optional LLVM dependency out of the IR headers. Look up spans
+  // by expression across the entire module: passes can move instructions
+  // between functions.
+  struct ExpressionMap;
+  std::unique_ptr<ExpressionMap> expressions;
+  BinaryLocations();
+  ~BinaryLocations();
+  const Span* findExpression(Expression* expr) const;
 
   // Track the extra delimiter positions that some instructions, in particular
   // control flow, have, like 'end' for loop and block. We keep these in a

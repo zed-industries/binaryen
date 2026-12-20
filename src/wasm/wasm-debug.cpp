@@ -586,10 +586,8 @@ struct LocationUpdater {
   // 0. Otherwise, return the new updated location.
   BinaryLocation getNewExprStart(BinaryLocation oldAddr) const {
     if (auto* expr = oldExprAddrMap.getStart(oldAddr)) {
-      auto iter = newLocations.expressions.find(expr);
-      if (iter != newLocations.expressions.end()) {
-        BinaryLocation newAddr = iter->second.start;
-        return newAddr;
+      if (auto* span = newLocations.findExpression(expr)) {
+        return span->start;
       }
     }
     return 0;
@@ -601,9 +599,8 @@ struct LocationUpdater {
 
   BinaryLocation getNewExprEnd(BinaryLocation oldAddr) const {
     if (auto* expr = oldExprAddrMap.getEnd(oldAddr)) {
-      auto iter = newLocations.expressions.find(expr);
-      if (iter != newLocations.expressions.end()) {
-        return iter->second.end;
+      if (auto* span = newLocations.findExpression(expr)) {
+        return span->end;
       }
     }
     return 0;
