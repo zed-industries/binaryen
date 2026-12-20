@@ -19,7 +19,9 @@
 
 #ifdef BUILD_LLVM_DWARF
 
+#include <exception>
 #include <map>
+#include <mutex>
 
 #include "support/threads.h"
 
@@ -45,9 +47,9 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/include/llvm/DebugInfo/DWARFContext.h"
 
-std::error_code dwarf2yaml(llvm::DWARFContext& DCtx,
-                           llvm::DWARFYAML::Data& Y,
-                           bool includeStrings);
+llvm::Error dwarf2yaml(llvm::DWARFContext& DCtx,
+                       llvm::DWARFYAML::Data& Y,
+                       bool includeStrings);
 #endif
 
 #include "wasm-binary.h"
@@ -136,7 +138,7 @@ bool shouldPreserveDWARF(PassOptions& options, Module& wasm) {
 //
 // 2. DWARFContext => DWARFYAML::Data
 //
-//     std::error_code dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y) {
+//     llvm::Error dwarf2yaml(DWARFContext&, DWARFYAML::Data&, bool);
 //
 // 3. DWARFYAML::Data => binary sections
 //
@@ -733,7 +735,11 @@ struct LocationUpdater {
   }
 
   BinaryLocation getNewDebugLineLocation(BinaryLocation old) const {
-    return debugLineMap.at(old);
+    auto it = debugLineMap.find(old);
+    if (it == debugLineMap.end()) {
+      Fatal() << "missing DWARF line table at offset " << old;
+    }
+    return it->second;
   }
 
   BinaryLocation normalizeAddress(BinaryLocation address) const {
@@ -773,17 +779,30 @@ static void parallelFor(size_t count, F update, size_t batch = 1) {
   }
   auto* pool = ThreadPool::get();
   std::atomic<size_t> next{0};
+  std::exception_ptr failure;
+  std::once_flag failed;
   std::vector<std::function<ThreadWorkState()>> workers(pool->size(), [&]() {
     auto start = next.fetch_add(batch, std::memory_order_relaxed);
     if (start >= count) {
       return ThreadWorkState::Finished;
     }
-    for (auto i = start; i < std::min(start + batch, count); ++i) {
-      update(i);
+    try {
+      for (auto i = start; i < std::min(start + batch, count); ++i) {
+        update(i);
+      }
+    } catch (...) {
+      // In particular, THROW_ON_FATAL embedders expect errors on the caller,
+      // not an uncaught exception on a worker thread.
+      std::call_once(failed, [&] { failure = std::current_exception(); });
+      next.store(count, std::memory_order_relaxed);
+      return ThreadWorkState::Finished;
     }
     return ThreadWorkState::More;
   });
   pool->work(workers);
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
 }
 
 // Update debug lines, and update the locationUpdater with debug line offset
@@ -804,7 +823,7 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
     // also leave it unchanged, so that the debugger ignores it based on the
     // initial zero; but it's easier and better to just not emit it at all).
     bool omittingRange = false;
-    llvm::DWARFYAML::ReadLineOpcodes(table, [&](auto& opcode) {
+    auto visit = [&](auto& opcode) {
       // Update the state, and check if we have a new row to emit.
       if (state.startsNewRange(opcode)) {
         omittingRange = false;
@@ -862,7 +881,12 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           state = LineState(table, sequenceId);
         }
       }
-    });
+    };
+    if (!llvm::DWARFYAML::ReadLineOpcodes(table, visit)) {
+      // Leave the length unset. Diagnose on the caller after all workers
+      // have released the pool locks.
+      return;
+    }
     // Sort the new addresses (which may be substantially different from the
     // original layout after optimization).
     auto byAddress = [](const LineState& left, const LineState& right) {
@@ -909,6 +933,9 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
   });
   BinaryLocation newLocation = 0;
   for (size_t i = 0; i < data.DebugLines.size(); i++) {
+    if (!computedLengths[i]) {
+      Fatal() << "invalid DWARF line opcode";
+    }
     auto& table = data.DebugLines[i];
     auto oldLocation = table.Position;
     locationUpdater.debugLineMap[oldLocation] = newLocation;
@@ -1447,8 +1474,8 @@ static auto relocateDWARFSections(Module& wasm,
     }
   }
   llvm::DWARFYAML::Data data;
-  if (dwarf2yaml(*info.context, data, includeStrings)) {
-    Fatal() << "Failed to parse DWARF to YAML";
+  if (auto error = dwarf2yaml(*info.context, data, includeStrings)) {
+    Fatal() << llvm::toString(std::move(error));
   }
 
   LocationUpdater locationUpdater(wasm, newLocations);

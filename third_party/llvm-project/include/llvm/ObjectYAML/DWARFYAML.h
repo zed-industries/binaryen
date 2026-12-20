@@ -178,7 +178,9 @@ struct LineTable {
   std::string Encoded;
 };
 
-void ReadLineOpcodes(const LineTable &Table,
+// Return false on an invalid encoding. The caller may be a pool worker;
+// process shutdown from there can deadlock on the pool's own locks.
+bool ReadLineOpcodes(const LineTable &Table,
                      function_ref<void(LineTableOpcode &)> Visit);
 
 struct Data {

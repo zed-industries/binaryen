@@ -358,28 +358,44 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
 
 bool dumpFileEntry(DataExtractor &Data, uint64_t &Offset,
                    DWARFYAML::File &File) {
-  File.Name = Data.getCStr(&Offset);
+  File.Name = Data.getCStrRef(&Offset);
   if (File.Name.empty())
     return false;
   File.DirIdx = Data.getULEB128(&Offset);
   File.ModTime = Data.getULEB128(&Offset);
+  // A failed ULEB read leaves the cursor in place, so a failure in any of
+  // the three adjacent ULEBs also prevents the last one from advancing.
+  auto Start = Offset;
   File.Length = Data.getULEB128(&Offset);
-  return true;
+  return Offset != Start;
 }
 
-void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
+static bool dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
+  auto Section = DCtx.getDWARFObj().getLineSection().Data;
   for (auto &DebugLines : Y.DebugLines) {
-    DataExtractor LineData(DCtx.getDWARFObj().getLineSection().Data,
-                           DCtx.isLittleEndian(), DebugLines.InputAddrSize);
+    DataExtractor LineData(Section, DCtx.isLittleEndian(),
+                           DebugLines.InputAddrSize);
     uint64_t Offset = DebugLines.Position;
-
+    if (Offset > Section.size() || Section.size() - Offset < 4)
+      return false;
     dumpInitialLength(LineData, Offset, DebugLines.Length);
     uint64_t LineTableLength = DebugLines.Length.getLength();
     uint64_t SizeOfPrologueLength = DebugLines.Length.isDWARF64() ? 8 : 4;
+    // The initial length occupies 4 or 12 bytes. Offset is already past it.
+    if (LineTableLength > Section.size() - Offset ||
+        LineTableLength < 2 + SizeOfPrologueLength)
+      return false;
+    const uint64_t LineEnd = Offset + LineTableLength;
     DebugLines.Version = LineData.getU16(&Offset);
     DebugLines.PrologueLength =
         LineData.getUnsigned(&Offset, SizeOfPrologueLength);
+    uint64_t FixedSize = DebugLines.Version >= 4 ? 6 : 5;
+    if (DebugLines.PrologueLength > LineEnd - Offset ||
+        DebugLines.PrologueLength < FixedSize)
+      return false;
     const uint64_t EndPrologue = DebugLines.PrologueLength + Offset;
+    LineData = DataExtractor(Section.take_front(EndPrologue),
+                             DCtx.isLittleEndian(), DebugLines.InputAddrSize);
 
     DebugLines.MinInstLength = LineData.getU8(&Offset);
     if (DebugLines.Version >= 4)
@@ -389,35 +405,37 @@ void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
     DebugLines.LineRange = LineData.getU8(&Offset);
     DebugLines.OpcodeBase = LineData.getU8(&Offset);
 
+    if (!DebugLines.LineRange || !DebugLines.OpcodeBase ||
+        DebugLines.OpcodeBase - 1u > EndPrologue - Offset)
+      return false;
     DebugLines.StandardOpcodeLengths.reserve(DebugLines.OpcodeBase - 1);
     for (uint8_t i = 1; i < DebugLines.OpcodeBase; ++i)
       DebugLines.StandardOpcodeLengths.push_back(LineData.getU8(&Offset));
 
-    while (Offset < EndPrologue) {
-      StringRef Dir = LineData.getCStr(&Offset);
-      if (!Dir.empty())
-        DebugLines.IncludeDirs.push_back(Dir);
-      else
+    while (true) {
+      auto Start = Offset;
+      StringRef Dir = LineData.getCStrRef(&Offset);
+      if (Offset == Start)
+        return false;
+      if (Dir.empty())
         break;
+      DebugLines.IncludeDirs.push_back(Dir);
     }
 
-    while (Offset < EndPrologue) {
+    while (Offset < EndPrologue && Section[Offset]) {
       DWARFYAML::File TmpFile;
-      if (dumpFileEntry(LineData, Offset, TmpFile))
-        DebugLines.Files.push_back(TmpFile);
-      else
-        break;
+      if (!dumpFileEntry(LineData, Offset, TmpFile))
+        return false;
+      DebugLines.Files.push_back(TmpFile);
     }
-
-    const uint64_t LineEnd =
-        LineTableLength + DebugLines.Position + SizeOfPrologueLength;
-    if (LineEnd > LineData.getData().size())
-      report_fatal_error("truncated DWARF line table");
-    DebugLines.InputProgram = LineData.getData().slice(Offset, LineEnd);
+    if (Offset == EndPrologue)
+      return false;
+    DebugLines.InputProgram = Section.slice(EndPrologue, LineEnd);
   }
+  return true;
 }
 
-void DWARFYAML::ReadLineOpcodes(const LineTable &DebugLines,
+bool DWARFYAML::ReadLineOpcodes(const LineTable &DebugLines,
                                 function_ref<void(LineTableOpcode &)> Visit) {
   DataExtractor LineData(DebugLines.InputProgram, /*IsLittleEndian=*/true,
                          DebugLines.InputAddrSize);
@@ -426,28 +444,38 @@ void DWARFYAML::ReadLineOpcodes(const LineTable &DebugLines,
     DWARFYAML::LineTableOpcode NewOp = {};
     NewOp.Opcode = (dwarf::LineNumberOps)LineData.getU8(&Offset);
     if (NewOp.Opcode == 0) {
-      auto StartExt = Offset;
       NewOp.ExtLen = LineData.getULEB128(&Offset);
+      // The length counts the subopcode and its operands, not the ULEB.
+      if (!NewOp.ExtLen ||
+          NewOp.ExtLen > DebugLines.InputProgram.size() - Offset)
+        return false;
+      const uint64_t End = Offset + NewOp.ExtLen;
       NewOp.SubOpcode = (dwarf::LineNumberExtendedOps)LineData.getU8(&Offset);
       switch (NewOp.SubOpcode) {
       case dwarf::DW_LNE_set_address:
+        if (End - Offset != DebugLines.InputAddrSize)
+          return false;
         NewOp.Data = LineData.getAddress(&Offset);
         break;
       case dwarf::DW_LNE_set_discriminator:
+        if (End == Offset)
+          return false;
         NewOp.Data = LineData.getULEB128(&Offset);
         break;
       case dwarf::DW_LNE_define_file:
-        dumpFileEntry(LineData, Offset, NewOp.FileEntry);
+        if (!dumpFileEntry(LineData, Offset, NewOp.FileEntry))
+          return false;
         break;
       case dwarf::DW_LNE_end_sequence:
         break;
       default:
-        if (NewOp.ExtLen > DebugLines.InputProgram.size() - StartExt)
-          report_fatal_error("truncated extended DWARF line opcode");
-        while (Offset < StartExt + NewOp.ExtLen)
-          NewOp.UnknownOpcodeData.push_back(LineData.getU8(&Offset));
+        // Binaryen ignores vendor extensions. Do not expand their payload.
+        Offset = End;
       }
+      if (Offset != End)
+        return false;
     } else if (NewOp.Opcode < DebugLines.OpcodeBase) {
+      const auto Operand = Offset;
       switch (NewOp.Opcode) {
       case dwarf::DW_LNS_copy:
       case dwarf::DW_LNS_negate_stmt:
@@ -462,28 +490,38 @@ void DWARFYAML::ReadLineOpcodes(const LineTable &DebugLines,
       case dwarf::DW_LNS_set_column:
       case dwarf::DW_LNS_set_isa:
         NewOp.Data = LineData.getULEB128(&Offset);
+        if (Offset == Operand)
+          return false;
         break;
 
       case dwarf::DW_LNS_advance_line:
         NewOp.SData = LineData.getSLEB128(&Offset);
+        if (Offset == Operand)
+          return false;
         break;
 
       case dwarf::DW_LNS_fixed_advance_pc:
         NewOp.Data = LineData.getU16(&Offset);
+        if (Offset == Operand)
+          return false;
         break;
 
       default:
         for (uint8_t i = 0;
-             i < DebugLines.StandardOpcodeLengths[NewOp.Opcode - 1]; ++i)
+             i < DebugLines.StandardOpcodeLengths[NewOp.Opcode - 1]; ++i) {
+          auto Start = Offset;
           NewOp.StandardOpcodeData.push_back(LineData.getULEB128(&Offset));
+          if (Offset == Start)
+            return false;
+        }
       }
     }
     Visit(NewOp);
   }
+  return true;
 }
 
-std::error_code dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y,
-                           bool IncludeStrings) {
+Error dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y, bool IncludeStrings) {
   Y.IsLittleEndian = true; // XXX BINARYEN
   dumpDebugAbbrev(DCtx, Y);
   if (IncludeStrings)
@@ -494,6 +532,7 @@ std::error_code dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y,
   dumpDebugInfo(DCtx, Y);
   // dumpDebugLoc relies on the address size being known from dumpDebugInfo.
   dumpDebugLoc(DCtx, Y); // XXX BINARYEN
-  dumpDebugLines(DCtx, Y);
-  return obj2yaml_error::success;
+  if (!dumpDebugLines(DCtx, Y))
+    return make_error<Obj2YamlError>("invalid DWARF line table");
+  return Error::success();
 }

@@ -4,7 +4,7 @@ import struct
 
 from scripts.test import shared
 from . import utils
-from .test_dwarf_relocation import custom, number, read_uleb, section, sections, uleb
+from .test_dwarf_relocation import custom, number, read_uleb, replace_section, section, sections, uleb
 
 
 class DWARFLocationTest(utils.BinaryenTestCase):
@@ -30,6 +30,29 @@ class DWARFLocationTest(utils.BinaryenTestCase):
         output = self.relocate_lines(line_module(padded=True), '-Os')
         self.assertEqual(output['.debug_info'], sections(line_module())['.debug_info'])
         self.assertEqual(output['.debug_line'], sections(line_module())['.debug_line'])
+
+    def test_unknown_extension_skips_exactly_its_payload(self):
+        start = b'\0\x05\x02\x03\0\0\0\x01'
+        end = b'\x09\x80\0\0\x01\x01'  # fixed_advance_pc 128, end_sequence
+        expected = self.relocate_lines(line_module(program=start + end), '-Os')
+        for length in (1, 127):
+            # A leftover NUL would misinterpret fixed_advance_pc as a length.
+            vendor = b'\0' + uleb(1 + length) + b'\x80' + bytes(length)
+            module = line_module(program=start + vendor + end)
+            self.assertEqual(self.relocate_lines(module, '-Os'), expected)
+
+    def test_truncated_operands_fail_without_reading_the_next_table(self):
+        for program in (b'\0\x02\x80', b'\0\x05\x02\x03', b'\0\x01\x02',
+                        b'\x09\x01', b'\x02\x80', b'\x03\x80'):
+            with self.subTest(program=program):
+                self.relocate_lines(line_module(program=program), '-Os',
+                                    error='invalid DWARF line opcode')
+
+    def test_line_table_length_is_bounded_before_addition(self):
+        module = line_module()
+        for header in (b'\xff' * 12, struct.pack('<I', 4096)):
+            broken = replace_section(module, '.debug_line', header)
+            self.relocate_lines(broken, '-Os', error='invalid DWARF line table')
 
     def test_adjacent_sequences_keep_their_shared_end_and_start(self):
         module = source_module(False, 0)
