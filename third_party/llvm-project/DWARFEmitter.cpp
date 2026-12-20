@@ -77,7 +77,14 @@ void DWARFYAML::EmitDebugStr(raw_ostream &OS, const DWARFYAML::Data &DI) {
 }
 
 void DWARFYAML::EmitDebugAbbrev(raw_ostream &OS, const DWARFYAML::Data &DI) {
+  const auto Start = OS.tell();
   for (const auto &AbbrevDecl : DI.AbbrevDecls) {
+    // Relocation only substitutes forms of equal encoded width, but padded
+    // LEBs can shrink. Keep each list at its original section offset so all
+    // CU headers (including those sharing a list) still point at its start.
+    auto Offset = OS.tell() - Start;
+    if (Offset < AbbrevDecl.ListOffset)
+      ZeroFillBytes(OS, AbbrevDecl.ListOffset - Offset);
     encodeULEB128(AbbrevDecl.Code, OS);
     // XXX BINARYEN This is a terminator.
     if (!AbbrevDecl.Code) {

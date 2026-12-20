@@ -66,7 +66,7 @@ struct Abbrev {
   // terminator). All abbreviations in the same list have the same offset
   // (DWARFAbbreviationDeclarationSet does not track anything else, and we don't
   // need it).
-  uint64_t ListOffset;
+  uint64_t ListOffset = 0;
 };
 
 struct ARangeDescriptor {

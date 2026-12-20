@@ -31,6 +31,20 @@ class DWARFLocationTest(utils.BinaryenTestCase):
         self.assertEqual(output['.debug_info'], sections(line_module())['.debug_info'])
         self.assertEqual(output['.debug_line'], sections(line_module())['.debug_line'])
 
+    def test_padded_declaration_preserves_next_abbreviation_list(self):
+        module = line_module()
+        data = sections(module)
+        abbrev = data['.debug_abbrev']
+        first = b'\x81\0' + abbrev[1:]
+        module = replace_section(module, '.debug_abbrev', first + abbrev)
+        info = bytearray(data['.debug_info'])
+        second = 4 + number(info, 0)
+        struct.pack_into('<I', info, second + 6, len(first))
+        module = replace_section(module, '.debug_info', info)
+        output = self.relocate_lines(module, '-Os')
+        offset = number(output['.debug_info'], second + 6)
+        self.assertEqual(output['.debug_abbrev'][offset:], abbrev)
+
     def test_unknown_extension_skips_exactly_its_payload(self):
         start = b'\0\x05\x02\x03\0\0\0\x01'
         end = b'\x09\x80\0\0\x01\x01'  # fixed_advance_pc 128, end_sequence

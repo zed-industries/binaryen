@@ -50,9 +50,10 @@ void dumpDebugAbbrev(DWARFContext &DCtx, DWARFYAML::Data &Y) {
       // DeclSets from each other, and to null-terminate the entire list
       // (LLVM works with or without this, but other decoders may error, see
       //  https://bugs.llvm.org/show_bug.cgi?id=44511).
-      DWARFYAML::Abbrev Abbrv;
+      DWARFYAML::Abbrev Abbrv{};
       Abbrv.Code = 0;
       Abbrv.Tag = dwarf::Tag(0);
+      Abbrv.ListOffset = ListOffset;
       Y.AbbrevDecls.push_back(Abbrv);
     }
   }
