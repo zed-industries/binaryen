@@ -526,6 +526,15 @@ void WasmBinaryWriter::writeFunctions() {
   auto sectionStart = startSection(BinaryConsts::Section::Code);
   o << U32LEB(importInfo->getNumDefinedFunctions());
   bool DWARF = Debug::hasDWARFSections(*getModule());
+  if (DWARF) {
+    // The original instruction count is a good estimate even after
+    // optimization. Avoid rehashing the entire module as we emit functions.
+    size_t count = 0;
+    for (auto& func : wasm->functions) {
+      count += func->expressionLocations.size();
+    }
+    binaryLocations.expressions.reserve(count);
+  }
   ModuleUtils::iterDefinedFunctions(*wasm, [&](Function* func) {
     assert(binaryLocationTrackedExpressionsForFunc.empty());
     // Do not smear any debug location from the previous function.

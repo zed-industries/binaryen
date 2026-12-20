@@ -19,6 +19,8 @@
 
 #ifdef BUILD_LLVM_DWARF
 
+#include <map>
+
 #ifdef __clang__
 // DWARFEmitter.h transitively includes llvm/ADT/iterator.h, which uses
 // std::iterator, which is deprecated in C++17. This can trigger a deprecation
@@ -392,10 +394,14 @@ private:
 // to let us use contextual information (we may know we are looking up the end
 // of an instruction).
 struct AddrExprMap {
-  std::unordered_map<BinaryLocation, Expression*> startMap;
-  std::unordered_map<BinaryLocation, Expression*> endMap;
-  std::vector<BinaryLocations::Span> spans;
-  std::vector<BinaryLocation> boundaries;
+  struct Instruction {
+    BinaryLocation start, end;
+    Expression* expr;
+  };
+  // We need sorted instruction boundaries for rounding DWARF addresses
+  // anyway. Use the same indexes for exact lookups, without allocating two
+  // additional hash table nodes per instruction.
+  std::vector<Instruction> starts, ends;
 
   // Some instructions have delimiter binary locations, like the else and end in
   // and if. Track those separately, including their expression and their id
@@ -405,58 +411,63 @@ struct AddrExprMap {
     Expression* expr;
     size_t id;
   };
-  std::unordered_map<BinaryLocation, DelimiterInfo> delimiterMap;
+  std::map<BinaryLocation, DelimiterInfo> delimiterMap;
 
   // Construct the map from the binaryLocations loaded from the wasm.
   AddrExprMap(const Module& wasm) {
+    size_t count = 0;
+    for (auto& func : wasm.functions) {
+      count += func->expressionLocations.size();
+    }
+    starts.reserve(count);
     for (auto& func : wasm.functions) {
       for (auto& [expr, span] : func->expressionLocations) {
-        add(expr, span);
+        starts.push_back({span.start, span.end, expr});
       }
       for (auto& [expr, delim] : func->delimiterLocations) {
         add(expr, delim);
       }
     }
-    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
-      return a.start < b.start;
-    });
-    std::sort(boundaries.begin(), boundaries.end());
-    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()),
-                     boundaries.end());
+    std::ranges::sort(starts, {}, &Instruction::start);
+    ends = starts;
+    std::ranges::sort(ends, {}, &Instruction::end);
+    assert(std::ranges::adjacent_find(starts, {}, &Instruction::start) ==
+           starts.end());
+    assert(std::ranges::adjacent_find(ends, {}, &Instruction::end) == ends.end());
   }
 
   // A DWARF boundary may lie inside an instruction's encoded operands. PCs
   // execute at opcode boundaries: rounding up preserves which instructions
   // belong to a half-open source range without guessing an operand's new size.
   BinaryLocation normalize(BinaryLocation address) const {
-    auto next = std::upper_bound(spans.begin(),
-                                 spans.end(),
-                                 address,
-                                 [](BinaryLocation value, const auto& span) {
-                                   return value < span.start;
-                                 });
-    if (next == spans.begin())
+    auto next =
+      std::ranges::lower_bound(starts, address, {}, &Instruction::start);
+    if (next == starts.begin() ||
+        (next != starts.end() && address == next->start) ||
+        address >= std::prev(next)->end) {
       return address;
-    const auto& span = *std::prev(next);
-    if (address <= span.start || address >= span.end)
-      return address;
-    return *std::lower_bound(boundaries.begin(), boundaries.end(), address);
+    }
+    // We are inside a span, so there is at least one end at or after address.
+    auto boundary =
+      std::ranges::lower_bound(ends, address, {}, &Instruction::end)->end;
+    if (next != starts.end()) {
+      boundary = std::min(boundary, next->start);
+    }
+    auto delimiter = delimiterMap.lower_bound(address);
+    if (delimiter != delimiterMap.end()) {
+      boundary = std::min(boundary, delimiter->first);
+    }
+    return boundary;
   }
 
   Expression* getStart(BinaryLocation addr) const {
-    auto iter = startMap.find(addr);
-    if (iter != startMap.end()) {
-      return iter->second;
-    }
-    return nullptr;
+    auto it = std::ranges::lower_bound(starts, addr, {}, &Instruction::start);
+    return it != starts.end() && it->start == addr ? it->expr : nullptr;
   }
 
   Expression* getEnd(BinaryLocation addr) const {
-    auto iter = endMap.find(addr);
-    if (iter != endMap.end()) {
-      return iter->second;
-    }
-    return nullptr;
+    auto it = std::ranges::lower_bound(ends, addr, {}, &Instruction::end);
+    return it != ends.end() && it->end == addr ? it->expr : nullptr;
   }
 
   DelimiterInfo getDelimiter(BinaryLocation addr) const {
@@ -468,21 +479,10 @@ struct AddrExprMap {
   }
 
 private:
-  void add(Expression* expr, const BinaryLocations::Span span) {
-    spans.push_back(span);
-    boundaries.push_back(span.start);
-    boundaries.push_back(span.end);
-    assert(!startMap.contains(span.start));
-    startMap[span.start] = expr;
-    assert(!endMap.contains(span.end));
-    endMap[span.end] = expr;
-  }
-
   void add(Expression* expr,
            const BinaryLocations::DelimiterLocations& delimiter) {
     for (Index i = 0; i < delimiter.size(); i++) {
       if (delimiter[i] != 0) {
-        boundaries.push_back(delimiter[i]);
         assert(!delimiterMap.contains(delimiter[i]));
         delimiterMap[delimiter[i]] = DelimiterInfo{expr, i};
       }
@@ -1312,6 +1312,11 @@ class DebugInfoReferences : public llvm::DWARFYAML::Visitor {
 public:
   DebugInfoReferences(llvm::DWARFYAML::Data& data)
     : llvm::DWARFYAML::Visitor(data) {
+    size_t count = 0;
+    for (auto& unit : data.CompileUnits) {
+      count += unit.Entries.size();
+    }
+    entries.reserve(count);
     for (auto& unit : data.CompileUnits) {
       units.emplace(unit.Offset, &unit);
       for (auto& entry : unit.Entries) {
