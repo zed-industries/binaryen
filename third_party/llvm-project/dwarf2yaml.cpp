@@ -473,10 +473,12 @@ void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
   }
 }
 
-std::error_code dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y) {
+std::error_code dwarf2yaml(DWARFContext &DCtx, DWARFYAML::Data &Y,
+                           bool IncludeStrings) {
   Y.IsLittleEndian = true; // XXX BINARYEN
   dumpDebugAbbrev(DCtx, Y);
-  dumpDebugStrings(DCtx, Y);
+  if (IncludeStrings)
+    dumpDebugStrings(DCtx, Y);
   dumpDebugARanges(DCtx, Y);
   dumpDebugRanges(DCtx, Y); // XXX BINARYEN
   dumpDebugPubSections(DCtx, Y);

@@ -45,7 +45,9 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/include/llvm/DebugInfo/DWARFContext.h"
 
-std::error_code dwarf2yaml(llvm::DWARFContext& DCtx, llvm::DWARFYAML::Data& Y);
+std::error_code dwarf2yaml(llvm::DWARFContext& DCtx,
+                           llvm::DWARFYAML::Data& Y,
+                           bool includeStrings);
 #endif
 
 #include "wasm-binary.h"
@@ -78,9 +80,12 @@ struct BinaryenDWARFInfo {
     // Get debug sections from the wasm.
     for (auto& section : wasm.customSections) {
       if (Name(section.name).startsWith(".debug_") && section.data.data()) {
-        // TODO: efficiency
-        sections[section.name.substr(1)] = llvm::MemoryBuffer::getMemBufferCopy(
-          llvm::StringRef(section.data.data(), section.data.size()));
+        // The context borrows the module's sections. A Wasm custom section
+        // need not have a trailing byte beyond its payload.
+        sections[section.name.substr(1)] = llvm::MemoryBuffer::getMemBuffer(
+          llvm::StringRef(section.data.data(), section.data.size()),
+          "",
+          /*RequiresNullTerminator=*/false);
       }
     }
     // Parse debug sections.
@@ -1418,12 +1423,24 @@ public:
   }
 };
 
-void writeDWARFSections(Module& wasm, const BinaryLocations& newLocations) {
+static auto relocateDWARFSections(Module& wasm,
+                                  const BinaryLocations& newLocations) {
   BinaryenDWARFInfo info(wasm);
 
-  // Convert to Data representation, which YAML can use to write.
+  // Relocation never changes the contents of the string table.
+  // Leave a normal string table in place. Preserve the existing emitter's
+  // normalization of unterminated and duplicate sections.
+  bool includeStrings = false;
+  bool sawStrings = false;
+  for (const auto& section : wasm.customSections) {
+    if (section.name == ".debug_str") {
+      includeStrings =
+        sawStrings || (!section.data.empty() && section.data.back() != '\0');
+      sawStrings = true;
+    }
+  }
   llvm::DWARFYAML::Data data;
-  if (dwarf2yaml(*info.context, data)) {
+  if (dwarf2yaml(*info.context, data, includeStrings)) {
     Fatal() << "Failed to parse DWARF to YAML";
   }
 
@@ -1441,12 +1458,12 @@ void writeDWARFSections(Module& wasm, const BinaryLocations& newLocations) {
   DebugInfoReferences references(data);
   references.relocate(wasm);
 
-  // Convert to binary sections.
-  auto newSections =
-    EmitDebugSections(data, false /* EmitFixups for debug_info */);
+  return EmitDebugSections(data, false /* EmitFixups for debug_info */);
+}
 
-  // Update the custom sections in the wasm.
-  // TODO: efficiency
+void writeDWARFSections(Module& wasm, const BinaryLocations& newLocations) {
+  // Destroy the borrowing context and all StringRefs before replacing data.
+  auto newSections = relocateDWARFSections(wasm, newLocations);
   for (auto& section : wasm.customSections) {
     if (Name(section.name).startsWith(".debug_")) {
       auto llvmName = section.name.substr(1);

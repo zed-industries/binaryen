@@ -76,7 +76,7 @@ void DWARFYAML::EmitDebugStr(raw_ostream &OS, const DWARFYAML::Data &DI) {
 }
 
 void DWARFYAML::EmitDebugAbbrev(raw_ostream &OS, const DWARFYAML::Data &DI) {
-  for (auto AbbrevDecl : DI.AbbrevDecls) {
+  for (const auto &AbbrevDecl : DI.AbbrevDecls) {
     encodeULEB128(AbbrevDecl.Code, OS);
     // XXX BINARYEN This is a terminator.
     if (!AbbrevDecl.Code) {
@@ -143,7 +143,7 @@ void DWARFYAML::EmitDebugRanges(raw_ostream &OS, const DWARFYAML::Data &DI) {
 
 // XXX BINARYEN
 void DWARFYAML::EmitDebugLoc(raw_ostream &OS, const DWARFYAML::Data &DI) {
-  for (auto Loc : DI.Locs) {
+  for (const auto &Loc : DI.Locs) {
     auto AddrSize = DI.CompileUnits[0].AddrSize;  // XXX BINARYEN
     // FIXME: Loc.Start etc should probably not be 32-bit.
     writeVariableSizedInteger((uint64_t)(int32_t)Loc.Start, AddrSize, OS, DI.IsLittleEndian);
@@ -154,9 +154,9 @@ void DWARFYAML::EmitDebugLoc(raw_ostream &OS, const DWARFYAML::Data &DI) {
     }
     if (Loc.Start != -1) {
       writeInteger((uint16_t)Loc.Location.size(), OS, DI.IsLittleEndian);
-      for (auto x : Loc.Location) {
-        writeInteger((uint8_t)x, OS, DI.IsLittleEndian);
-      }
+      if (!Loc.Location.empty())
+        OS.write(reinterpret_cast<const char *>(Loc.Location.data()),
+                 Loc.Location.size());
     }
   }
 }
@@ -318,7 +318,7 @@ static void EmitDebugLineInternal(raw_ostream &RealOS,
       EmitFileEntry(OS, File);
     OS.write('\0');
 
-    for (auto Op : LineTable.Opcodes) {
+    for (const auto &Op : LineTable.Opcodes) {
       writeInteger((uint8_t)Op.Opcode, OS, DI.IsLittleEndian);
       if (Op.Opcode == 0) {
         encodeULEB128(Op.ExtLen, OS);
