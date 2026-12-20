@@ -5,6 +5,24 @@ from . import utils
 
 
 class DWARFRelocationTest(utils.BinaryenTestCase):
+    def test_string_table_roundtrip(self):
+        # Empty strings count towards DW_FORM_strp offsets. The old emitter
+        # also terminated a missing final NUL and used the last table when
+        # multiple sections had the same name.
+        strings = b'\0first\0\0second\0'
+        for tables in ([strings], [strings[:-1]], [b'other\0', strings]):
+            with self.subTest(tables=tables):
+                module = make_module(False)
+                for table in tables:
+                    module += custom('.debug_str', table)
+                with open('strings.wasm', 'wb') as stream:
+                    stream.write(module)
+                shared.run_process(shared.WASM_OPT + [
+                    'strings.wasm', '-g', '-Os', '-o', 'strings-out.wasm'])
+                with open('strings-out.wasm', 'rb') as stream:
+                    output = stream.read()
+                self.assertEqual(output.count(custom('.debug_str', strings)), len(tables))
+
     def test_removed_aranges_shrink_without_losing_later_contributions(self):
         module = make_module(False)
         data = sections(module)
