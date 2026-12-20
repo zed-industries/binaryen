@@ -304,12 +304,8 @@ public:
   }
 
   void writeInlineString(std::string_view name) {
-    auto size = name.size();
-    auto data = name.data();
-    *this << U32LEB(size);
-    for (size_t i = 0; i < size; i++) {
-      *this << int8_t(data[i]);
-    }
+    *this << U32LEB(name.size());
+    insert(end(), name.begin(), name.end());
   }
 };
 
@@ -1557,11 +1553,12 @@ private:
 
   // General debugging info: track locations as we write.
   BinaryLocations binaryLocations;
-  size_t binaryLocationsSizeAtSectionStart;
+  size_t codeSectionBodyStart = 0;
   // Track the expressions that we added for the current function being
   // written, so that we can update those specific binary locations when
   // the function is written out.
   std::vector<Expression*> binaryLocationTrackedExpressionsForFunc;
+  std::vector<BinaryLocations::DelimiterLocations*> trackedDelimitersForFunc;
 
   // Maps function names to their mapped locals. This is used when we emit the
   // local names section: we map the locals when writing the function, save that

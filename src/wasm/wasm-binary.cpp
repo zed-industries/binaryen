@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <optional>
 
@@ -148,7 +149,6 @@ template<typename T> int32_t WasmBinaryWriter::startSection(T code) {
   if (sourceMap) {
     sourceMapLocationsSizeAtSectionStart = sourceMapLocations.size();
   }
-  binaryLocationsSizeAtSectionStart = binaryLocations.expressions.size();
   return writeU32LEBPlaceholder(); // section size to be filled in later
 }
 
@@ -159,41 +159,6 @@ void WasmBinaryWriter::finishSection(int32_t start) {
          i < sourceMapLocations.size();
          ++i) {
       sourceMapLocations[i].first -= adjustmentForLEBShrinking;
-    }
-  }
-
-  if (binaryLocationsSizeAtSectionStart != binaryLocations.expressions.size()) {
-    // We added the binary locations, adjust them: they must be relative
-    // to the code section.
-    assert(binaryLocationsSizeAtSectionStart == 0);
-    // The section type byte is right before the LEB for the size; we want
-    // offsets that are relative to the body, which is after that section type
-    // byte and the the size LEB.
-    //
-    // We can compute the size of the size field LEB by considering the original
-    // size of the maximal LEB, and the adjustment due to shrinking.
-    auto sizeFieldSize = MaxLEB32Bytes - adjustmentForLEBShrinking;
-    auto body = start + sizeFieldSize;
-    // Offsets are relative to the body of the code section: after the
-    // section type byte and the size.
-    // Everything was moved by the adjustment, track that. After this,
-    // we are at the right absolute address.
-    // We are relative to the section start.
-    auto totalAdjustment = adjustmentForLEBShrinking + body;
-    for (auto& [_, locations] : binaryLocations.expressions) {
-      locations.start -= totalAdjustment;
-      locations.end -= totalAdjustment;
-    }
-    for (auto& [_, locations] : binaryLocations.functions) {
-      locations.start -= totalAdjustment;
-      locations.declarations -= totalAdjustment;
-      locations.end -= totalAdjustment;
-      locations.instructions -= totalAdjustment;
-    }
-    for (auto& [_, locations] : binaryLocations.delimiters) {
-      for (auto& item : locations) {
-        item -= totalAdjustment;
-      }
     }
   }
 }
@@ -524,6 +489,9 @@ void WasmBinaryWriter::writeFunctions() {
   }
 
   auto sectionStart = startSection(BinaryConsts::Section::Code);
+  // Shrinking the section size LEB moves the body and all its instructions
+  // together, so code-relative offsets need only the per-function adjustment.
+  codeSectionBodyStart = o.size();
   o << U32LEB(importInfo->getNumDefinedFunctions());
   bool DWARF = Debug::hasDWARFSections(*getModule());
   if (DWARF) {
@@ -583,16 +551,13 @@ void WasmBinaryWriter::writeFunctions() {
         }
       }
       for (auto* curr : binaryLocationTrackedExpressionsForFunc) {
-        // We added the binary locations, adjust them: they must be relative
-        // to the code section.
         auto& span = binaryLocations.expressions[curr];
         span.start -= adjustmentForLEBShrinking;
         span.end -= adjustmentForLEBShrinking;
-        auto iter = binaryLocations.delimiters.find(curr);
-        if (iter != binaryLocations.delimiters.end()) {
-          for (auto& item : iter->second) {
-            item -= adjustmentForLEBShrinking;
-          }
+      }
+      for (auto* delimiters : trackedDelimitersForFunc) {
+        for (auto& item : *delimiters) {
+          item -= adjustmentForLEBShrinking;
         }
       }
     }
@@ -602,14 +567,17 @@ void WasmBinaryWriter::writeFunctions() {
     if (!binaryLocationTrackedExpressionsForFunc.empty() ||
         !func->codeAnnotations.empty()) {
       binaryLocations.functions[func] = BinaryLocations::FunctionLocations{
-        BinaryLocation(sizePos),
-        BinaryLocation(start - adjustmentForLEBShrinking),
-        BinaryLocation(o.size()),
-        BinaryLocation(instructions - adjustmentForLEBShrinking)};
+        BinaryLocation(sizePos - codeSectionBodyStart),
+        BinaryLocation(start - adjustmentForLEBShrinking -
+                       codeSectionBodyStart),
+        BinaryLocation(o.size() - codeSectionBodyStart),
+        BinaryLocation(instructions - adjustmentForLEBShrinking -
+                       codeSectionBodyStart)};
     }
     tableOfContents.functionBodies.emplace_back(
       func->name, sizePos + sizeFieldSize, size);
     binaryLocationTrackedExpressionsForFunc.clear();
+    trackedDelimitersForFunc.clear();
 
     if (func->getParams().size() > WebLimitations::MaxFunctionParams) {
       std::cerr << "Some VMs may not accept this binary because it has a large "
@@ -1545,10 +1513,14 @@ void WasmBinaryWriter::writeLateCustomSections() {
 }
 
 void WasmBinaryWriter::writeCustomSection(const CustomSection& section) {
-  auto start = startSection(BinaryConsts::Custom);
-  writeInlineString(section.name.c_str());
+  // Unlike generated sections the full size is known. Backpatching a padded
+  // length would move the entire payload, including large DWARF sections.
+  std::string_view name(section.name.c_str());
+  auto nameLengthBytes = (std::bit_width(name.size() | size_t(1)) + 6) / 7;
+  o << uint8_t(BinaryConsts::Custom)
+    << U32LEB(nameLengthBytes + name.size() + section.data.size());
+  writeInlineString(name);
   o.insert(o.end(), section.data.begin(), section.data.end());
-  finishSection(start);
 }
 
 void WasmBinaryWriter::writeFeaturesSection() {
@@ -1745,7 +1717,7 @@ void WasmBinaryWriter::trackExpressionStart(Expression* curr, Function* func) {
   if (func && (!func->expressionLocations.empty() ||
                func->codeAnnotations.contains(curr))) {
     binaryLocations.expressions[curr] =
-      BinaryLocations::Span{BinaryLocation(o.size()), 0};
+      BinaryLocations::Span{BinaryLocation(o.size() - codeSectionBodyStart), 0};
     binaryLocationTrackedExpressionsForFunc.push_back(curr);
   }
 }
@@ -1755,7 +1727,7 @@ void WasmBinaryWriter::trackExpressionEnd(Expression* curr, Function* func) {
   //       enable that here.
   if (func && !func->expressionLocations.empty()) {
     auto& span = binaryLocations.expressions.at(curr);
-    span.end = o.size();
+    span.end = o.size() - codeSectionBodyStart;
   }
 }
 
@@ -1765,7 +1737,11 @@ void WasmBinaryWriter::trackExpressionDelimiter(Expression* curr,
   // TODO: If we need to track the delimiters of annotated code locations, we
   //       need to enable that here.
   if (func && !func->expressionLocations.empty()) {
-    binaryLocations.delimiters[curr][id] = o.size();
+    auto& locations = binaryLocations.delimiters[curr];
+    if (locations.empty()) {
+      trackedDelimitersForFunc.push_back(&locations);
+    }
+    locations[id] = o.size() - codeSectionBodyStart;
   }
 }
 
