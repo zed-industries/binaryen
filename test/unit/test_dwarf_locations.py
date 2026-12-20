@@ -54,6 +54,19 @@ class DWARFLocationTest(utils.BinaryenTestCase):
             broken = replace_section(module, '.debug_line', header)
             self.relocate_lines(broken, '-Os', error='invalid DWARF line table')
 
+    def test_line_offsets_use_emitted_widths(self):
+        # stmt_list in the second CU must point just past the first *output*
+        # table. Also check the payload length byte of DW_LNE_set_address.
+        for module, flags, width in (
+                (line_module(addr_size=8), ['-all', '--roundtrip'], 8),
+                (line_module(addr_size=8), ['-all', '--memory64-lowering'], 4),
+                (line_module(dwarf64=True), ['-Os'], 4)):
+            with self.subTest(flags=flags):
+                output = self.relocate_lines(module, *flags)
+                expected = sections(line_module(addr_size=width))
+                self.assertEqual(output['.debug_line'], expected['.debug_line'])
+                self.assertEqual(output['.debug_info'], expected['.debug_info'])
+
     def test_adjacent_sequences_keep_their_shared_end_and_start(self):
         module = source_module(False, 0)
         data = sections(module)
@@ -133,7 +146,7 @@ class DWARFLocationTest(utils.BinaryenTestCase):
                     self.assertEqual(location, (42, 7))
 
 
-def line_module(*, padded=False, program=None, addr_size=4):
+def line_module(*, padded=False, program=None, addr_size=4, dwarf64=False):
     # Two compilation units ensure the line programs can run on workers.
     prologue = bytes([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0])
     address = bytes([0, 1 + addr_size, 2]) + (3).to_bytes(addr_size, 'little')
@@ -142,6 +155,9 @@ def line_module(*, padded=False, program=None, addr_size=4):
         program = address + end
 
     def table(opcodes):
+        if dwarf64:
+            data = struct.pack('<HQ', 4, len(prologue)) + prologue + opcodes
+            return struct.pack('<IQ', 0xffffffff, len(data)) + data
         data = struct.pack('<HI', 4, len(prologue)) + prologue + opcodes
         return struct.pack('<I', len(data)) + data
 

@@ -285,10 +285,9 @@ std::string DWARFYAML::EncodeLineTable(const LineTable &LineTable,
   std::string Buffer;
   raw_string_ostream OS(Buffer);
 
-  uint64_t SizeOfPrologueLength = LineTable.Length.isDWARF64() ? 8 : 4;
   writeInteger((uint16_t)LineTable.Version, OS, DI.IsLittleEndian);
-  writeVariableSizedInteger(LineTable.PrologueLength, SizeOfPrologueLength, OS,
-                            DI.IsLittleEndian);
+  // EmitDebugLine writes a DWARF32 initial length even for DWARF64 input.
+  writeInteger((uint32_t)LineTable.PrologueLength, OS, DI.IsLittleEndian);
   writeInteger((uint8_t)LineTable.MinInstLength, OS, DI.IsLittleEndian);
   if (LineTable.Version >= 4)
     writeInteger((uint8_t)LineTable.MaxOpsPerInst, OS, DI.IsLittleEndian);

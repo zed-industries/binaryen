@@ -300,16 +300,14 @@ struct LineState {
   // table entry (that will be emitted in the updated DWARF debug line section).
   void emitDiff(const LineState& old,
                 std::vector<llvm::DWARFYAML::LineTableOpcode>& newOpcodes,
-                const llvm::DWARFYAML::LineTable& table,
+                uint8_t addressSize,
                 bool endSequence) const {
     bool useSpecial = false;
     if (addr != old.addr || line != old.line) {
       // Try to use a special opcode TODO
     }
     if (addr != old.addr && !useSpecial) {
-      // len = 1 (subopcode) + 4 (wasm32 address)
-      // FIXME: look at AddrSize on the Unit.
-      auto item = makeItem(llvm::dwarf::DW_LNE_set_address, 5);
+      auto item = makeItem(llvm::dwarf::DW_LNE_set_address, 1 + addressSize);
       item.Data = addr;
       newOpcodes.push_back(item);
     }
@@ -808,9 +806,7 @@ static void parallelFor(size_t count, F update, size_t batch = 1) {
 // Update debug lines, and update the locationUpdater with debug line offset
 // changes so we can update offsets into the debug line section.
 static void updateDebugLines(llvm::DWARFYAML::Data& data,
-                             LocationUpdater& locationUpdater,
-                             bool is64) {
-  std::vector<size_t> computedLengths(data.DebugLines.size());
+                             LocationUpdater& locationUpdater) {
   parallelFor(data.DebugLines.size(), [&](size_t index) {
     auto& table = data.DebugLines[index];
     uint32_t sequenceId = 0;
@@ -883,7 +879,7 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
       }
     };
     if (!llvm::DWARFYAML::ReadLineOpcodes(table, visit)) {
-      // Leave the length unset. Diagnose on the caller after all workers
+      // Leave the output empty. Diagnose on the caller after all workers
       // have released the pool locks.
       return;
     }
@@ -917,31 +913,27 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
         // the next line is in a different sequence.
         bool endSequence = state.endSequence || i + 1 == newRows.size() ||
                            newRows[i + 1].sequenceId != state.sequenceId;
-        state.emitDiff(lastState, table.Opcodes, table, endSequence);
+        state.emitDiff(lastState,
+                       table.Opcodes,
+                       data.CompileUnits.front().AddrSize,
+                       endSequence);
       }
     }
-    // Measure and emit in the same pass. If lowering changes the address
-    // width or the length field, keep the opcodes for re-encoding after layout.
-    auto encoded = llvm::DWARFYAML::EncodeLineTable(table, data);
-    computedLengths[index] = encoded.size();
-    if (!data.CompileUnits.empty() &&
-        data.CompileUnits.front().AddrSize == (is64 ? 8 : 4) &&
-        !table.Length.isDWARF64()) {
-      table.Encoded = std::move(encoded);
-      std::vector<llvm::DWARFYAML::LineTableOpcode>().swap(table.Opcodes);
-    }
+    table.Encoded = llvm::DWARFYAML::EncodeLineTable(table, data);
+    std::vector<llvm::DWARFYAML::LineTableOpcode>().swap(table.Opcodes);
   });
-  BinaryLocation newLocation = 0;
-  for (size_t i = 0; i < data.DebugLines.size(); i++) {
-    if (!computedLengths[i]) {
+  uint64_t newLocation = 0;
+  for (auto& table : data.DebugLines) {
+    if (table.Encoded.empty()) {
       Fatal() << "invalid DWARF line opcode";
     }
-    auto& table = data.DebugLines[i];
-    auto oldLocation = table.Position;
-    locationUpdater.debugLineMap[oldLocation] = newLocation;
+    if (newLocation > UINT32_MAX) {
+      Fatal() << "DWARF line table offset overflow";
+    }
+    locationUpdater.debugLineMap[table.Position] = newLocation;
     table.Position = newLocation;
-    newLocation += computedLengths[i] + AddressSize;
-    table.Length.setLength(computedLengths[i]);
+    table.Length.setLength(table.Encoded.size());
+    newLocation += sizeof(uint32_t) + table.Encoded.size();
   }
 }
 
@@ -1055,8 +1047,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
 
 static void updateCompileUnits(const BinaryenDWARFInfo& info,
                                llvm::DWARFYAML::Data& yaml,
-                               LocationUpdater& locationUpdater,
-                               bool is64) {
+                               LocationUpdater& locationUpdater) {
   // Materialize the ranges on the caller: LLVM's dies() can parse lazily.
   using DIEs = decltype(std::declval<llvm::DWARFUnit&>().dies());
   std::vector<DIEs> dies;
@@ -1067,12 +1058,6 @@ static void updateCompileUnits(const BinaryenDWARFInfo& info,
   std::vector<UnitLocations> locations(dies.size());
   parallelFor(dies.size(), [&](size_t i) {
     auto& unit = yaml.CompileUnits[i];
-    // Memory64Lowering may change the width of DW_AT_low_pc.
-    auto newAddrSize = is64 ? 8 : 4;
-    if (newAddrSize != unit.AddrSize) {
-      unit.AddrSize = newAddrSize;
-      unit.AddrSizeChanged = true;
-    }
     iterContextAndYAML(
       dies[i], unit.Entries, [&](const auto& die, auto& entry) {
         if (auto* abbrev = die.getAbbreviationDeclarationPtr()) {
@@ -1480,9 +1465,17 @@ static auto relocateDWARFSections(Module& wasm,
 
   LocationUpdater locationUpdater(wasm, newLocations);
 
-  bool is64 = wasm.memories.size() > 0 ? wasm.memories[0]->is64() : false;
-  updateDebugLines(data, locationUpdater, is64);
-  updateCompileUnits(info, data, locationUpdater, is64);
+  // Memory64Lowering can change both low_pc and set_address. Establish the
+  // output width before measuring line tables; the decoder kept the input
+  // width in each table.
+  uint8_t addressSize =
+    !wasm.memories.empty() && wasm.memories[0]->is64() ? 8 : 4;
+  for (auto& unit : data.CompileUnits) {
+    unit.AddrSizeChanged = unit.AddrSize != addressSize;
+    unit.AddrSize = addressSize;
+  }
+  updateDebugLines(data, locationUpdater);
+  updateCompileUnits(info, data, locationUpdater);
 
   updateRanges(data, locationUpdater);
 
