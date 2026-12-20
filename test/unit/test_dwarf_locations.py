@@ -67,6 +67,14 @@ class DWARFLocationTest(utils.BinaryenTestCase):
                 self.assertEqual(output['.debug_line'], expected['.debug_line'])
                 self.assertEqual(output['.debug_info'], expected['.debug_info'])
 
+    def test_line_prologue_uses_emitted_file_entry_widths(self):
+        # The directory index shrinks by one byte when re-encoded.
+        module = line_module(file_entry=b'a\0\x80\0\0\0')
+        output = self.relocate_lines(module, '--roundtrip')
+        expected = sections(line_module(file_entry=b'a\0\0\0\0'))
+        self.assertEqual(output['.debug_line'], expected['.debug_line'])
+        self.assertEqual(output['.debug_info'], expected['.debug_info'])
+
     def test_adjacent_sequences_keep_their_shared_end_and_start(self):
         module = source_module(False, 0)
         data = sections(module)
@@ -146,9 +154,10 @@ class DWARFLocationTest(utils.BinaryenTestCase):
                     self.assertEqual(location, (42, 7))
 
 
-def line_module(*, padded=False, program=None, addr_size=4, dwarf64=False):
+def line_module(*, padded=False, program=None, addr_size=4, dwarf64=False, file_entry=b''):
     # Two compilation units ensure the line programs can run on workers.
-    prologue = bytes([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0])
+    prologue = bytes([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])
+    prologue += file_entry + b'\0'
     address = bytes([0, 1 + addr_size, 2]) + (3).to_bytes(addr_size, 'little')
     end = b'\0\x01\x01'
     if program is None:

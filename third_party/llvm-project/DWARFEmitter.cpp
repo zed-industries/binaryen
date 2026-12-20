@@ -21,6 +21,7 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/SwapByteOrder.h"
 #include "llvm/Support/YAMLTraits.h"
 #include "llvm/Support/raw_ostream.h"
@@ -287,7 +288,9 @@ std::string DWARFYAML::EncodeLineTable(const LineTable &LineTable,
 
   writeInteger((uint16_t)LineTable.Version, OS, DI.IsLittleEndian);
   // EmitDebugLine writes a DWARF32 initial length even for DWARF64 input.
-  writeInteger((uint32_t)LineTable.PrologueLength, OS, DI.IsLittleEndian);
+  auto LengthOffset = OS.tell();
+  writeInteger(uint32_t(0), OS, DI.IsLittleEndian);
+  auto PrologueStart = OS.tell();
   writeInteger((uint8_t)LineTable.MinInstLength, OS, DI.IsLittleEndian);
   if (LineTable.Version >= 4)
     writeInteger((uint8_t)LineTable.MaxOpsPerInst, OS, DI.IsLittleEndian);
@@ -308,6 +311,8 @@ std::string DWARFYAML::EncodeLineTable(const LineTable &LineTable,
   for (auto File : LineTable.Files)
     EmitFileEntry(OS, File);
   OS.write('\0');
+  // File entry ULEBs can shrink and input padding is not re-emitted.
+  auto PrologueLength = OS.tell() - PrologueStart;
 
   for (const auto &Op : LineTable.Opcodes) {
     writeInteger((uint8_t)Op.Opcode, OS, DI.IsLittleEndian);
@@ -366,6 +371,8 @@ std::string DWARFYAML::EncodeLineTable(const LineTable &LineTable,
   OS.flush();
   if (Buffer.size() >= UINT32_MAX)
     llvm_unreachable("Table is too big");
+  support::endian::write32(Buffer.data() + LengthOffset, PrologueLength,
+                           DI.IsLittleEndian ? support::little : support::big);
   return Buffer;
 }
 
