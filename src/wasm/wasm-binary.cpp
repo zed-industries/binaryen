@@ -1547,9 +1547,7 @@ void WasmBinaryWriter::writeLateCustomSections() {
 void WasmBinaryWriter::writeCustomSection(const CustomSection& section) {
   auto start = startSection(BinaryConsts::Custom);
   writeInlineString(section.name.c_str());
-  for (size_t i = 0; i < section.data.size(); i++) {
-    o << uint8_t(section.data[i]);
-  }
+  o.insert(o.end(), section.data.begin(), section.data.end());
   finishSection(start);
 }
 
