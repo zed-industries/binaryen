@@ -2445,7 +2445,8 @@ void BinaryInstWriter::emitCatch(Try* curr, Index i) {
 
 void BinaryInstWriter::emitCatchAll(Try* curr) {
   if (func) {
-    parent.trackExpressionDelimiter(curr, func, curr->catchBodies.size());
+    // The reader numbers catch_all immediately after the tagged catches.
+    parent.trackExpressionDelimiter(curr, func, curr->catchTags.size());
   }
   o << static_cast<int8_t>(BinaryConsts::CatchAll_Legacy);
 }

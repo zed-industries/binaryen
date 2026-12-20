@@ -581,7 +581,9 @@ void WasmBinaryWriter::writeFunctions() {
       }
       for (auto* delimiters : trackedDelimitersForFunc) {
         for (auto& item : *delimiters) {
-          item -= adjustmentForLEBShrinking;
+          if (item) {
+            item -= adjustmentForLEBShrinking;
+          }
         }
       }
     }
