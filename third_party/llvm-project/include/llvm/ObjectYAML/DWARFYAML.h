@@ -15,10 +15,12 @@
 #ifndef LLVM_OBJECTYAML_DWARFYAML_H
 #define LLVM_OBJECTYAML_DWARFYAML_H
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/YAMLTraits.h"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -168,7 +170,16 @@ struct LineTable {
   std::vector<StringRef> IncludeDirs;
   std::vector<File> Files;
   std::vector<LineTableOpcode> Opcodes;
+
+  // Binaryen reads the input program on demand and keeps the encoded result
+  // rather than retaining expanded opcodes for every compilation unit.
+  StringRef InputProgram;
+  uint8_t InputAddrSize = 0;
+  std::string Encoded;
 };
+
+void ReadLineOpcodes(const LineTable &Table,
+                     function_ref<void(LineTableOpcode &)> Visit);
 
 struct Data {
   bool IsLittleEndian;

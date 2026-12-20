@@ -26,6 +26,7 @@ class raw_ostream;
 namespace DWARFYAML {
 
 struct Data;
+struct LineTable;
 struct PubSection;
 
 void EmitDebugAbbrev(raw_ostream &OS, const Data &DI);
@@ -38,10 +39,8 @@ void EmitPubSection(raw_ostream &OS, const PubSection &Sect,
                     bool IsLittleEndian);
 void EmitDebugInfo(raw_ostream &OS, const Data &DI);
 void EmitDebugLine(raw_ostream &OS, const Data &DI);
-// XXX BINARYEN: Same as EmitDebugLine but also update the Length field in
-//               the YAML as we write. We use that information to update
-//               offsets into the debug line section.
-void ComputeDebugLine(Data &DI, std::vector<size_t>& computedLengths);
+// Encode one line table without its initial length field.
+std::string EncodeLineTable(const LineTable &Table, const Data &DI);
 
 // Compute canonical CU lengths and section-relative CU/DIE offsets.
 void ComputeDebugInfoLayout(Data &DI);

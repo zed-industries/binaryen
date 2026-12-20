@@ -280,123 +280,107 @@ static void EmitFileEntry(raw_ostream &OS, const DWARFYAML::File &File) {
   encodeULEB128(File.Length, OS);
 }
 
-// XXX BINARYEN: Refactor to an *Internal method that allows us to optionally
-//               compute the new lengths.
-static void EmitDebugLineInternal(raw_ostream &RealOS,
-                                  const DWARFYAML::Data &DI,
-                                  std::vector<size_t>* computedLengths) {
-  for (auto &LineTable : DI.DebugLines) {
-    // XXX BINARYEN We need to update each line table's length. Write to a
-    // temp stream first, then get the size from that.
-    std::string Buffer;
-    raw_string_ostream OS(Buffer);
+std::string DWARFYAML::EncodeLineTable(const LineTable &LineTable,
+                                       const Data &DI) {
+  std::string Buffer;
+  raw_string_ostream OS(Buffer);
 
-    // XXX BINARYEN writeInitialLength(LineTable.Length, OS, DI.IsLittleEndian);
+  uint64_t SizeOfPrologueLength = LineTable.Length.isDWARF64() ? 8 : 4;
+  writeInteger((uint16_t)LineTable.Version, OS, DI.IsLittleEndian);
+  writeVariableSizedInteger(LineTable.PrologueLength, SizeOfPrologueLength, OS,
+                            DI.IsLittleEndian);
+  writeInteger((uint8_t)LineTable.MinInstLength, OS, DI.IsLittleEndian);
+  if (LineTable.Version >= 4)
+    writeInteger((uint8_t)LineTable.MaxOpsPerInst, OS, DI.IsLittleEndian);
+  writeInteger((uint8_t)LineTable.DefaultIsStmt, OS, DI.IsLittleEndian);
+  writeInteger((uint8_t)LineTable.LineBase, OS, DI.IsLittleEndian);
+  writeInteger((uint8_t)LineTable.LineRange, OS, DI.IsLittleEndian);
+  writeInteger((uint8_t)LineTable.OpcodeBase, OS, DI.IsLittleEndian);
 
-    uint64_t SizeOfPrologueLength = LineTable.Length.isDWARF64() ? 8 : 4;
-    writeInteger((uint16_t)LineTable.Version, OS, DI.IsLittleEndian);
-    writeVariableSizedInteger(LineTable.PrologueLength, SizeOfPrologueLength,
-                              OS, DI.IsLittleEndian);
-    writeInteger((uint8_t)LineTable.MinInstLength, OS, DI.IsLittleEndian);
-    if (LineTable.Version >= 4)
-      writeInteger((uint8_t)LineTable.MaxOpsPerInst, OS, DI.IsLittleEndian);
-    writeInteger((uint8_t)LineTable.DefaultIsStmt, OS, DI.IsLittleEndian);
-    writeInteger((uint8_t)LineTable.LineBase, OS, DI.IsLittleEndian);
-    writeInteger((uint8_t)LineTable.LineRange, OS, DI.IsLittleEndian);
-    writeInteger((uint8_t)LineTable.OpcodeBase, OS, DI.IsLittleEndian);
+  for (auto OpcodeLength : LineTable.StandardOpcodeLengths)
+    writeInteger((uint8_t)OpcodeLength, OS, DI.IsLittleEndian);
 
-    for (auto OpcodeLength : LineTable.StandardOpcodeLengths)
-      writeInteger((uint8_t)OpcodeLength, OS, DI.IsLittleEndian);
-
-    for (auto IncludeDir : LineTable.IncludeDirs) {
-      OS.write(IncludeDir.data(), IncludeDir.size());
-      OS.write('\0');
-    }
+  for (auto IncludeDir : LineTable.IncludeDirs) {
+    OS.write(IncludeDir.data(), IncludeDir.size());
     OS.write('\0');
+  }
+  OS.write('\0');
 
-    for (auto File : LineTable.Files)
-      EmitFileEntry(OS, File);
-    OS.write('\0');
+  for (auto File : LineTable.Files)
+    EmitFileEntry(OS, File);
+  OS.write('\0');
 
-    for (const auto &Op : LineTable.Opcodes) {
-      writeInteger((uint8_t)Op.Opcode, OS, DI.IsLittleEndian);
-      if (Op.Opcode == 0) {
-        encodeULEB128(Op.ExtLen, OS);
-        writeInteger((uint8_t)Op.SubOpcode, OS, DI.IsLittleEndian);
-        switch (Op.SubOpcode) {
-        case dwarf::DW_LNE_set_address:
-          writeVariableSizedInteger(Op.Data, DI.CompileUnits[0].AddrSize, OS,
-                                    DI.IsLittleEndian);
-          break;
-        case dwarf::DW_LNE_set_discriminator:
-          encodeULEB128(Op.Data, OS);
-          break;
-        case dwarf::DW_LNE_define_file:
-          EmitFileEntry(OS, Op.FileEntry);
-          break;
-        case dwarf::DW_LNE_end_sequence:
-          break;
-        default:
-          for (auto OpByte : Op.UnknownOpcodeData)
-            writeInteger((uint8_t)OpByte, OS, DI.IsLittleEndian);
-        }
-      } else if (Op.Opcode < LineTable.OpcodeBase) {
-        switch (Op.Opcode) {
-        case dwarf::DW_LNS_copy:
-        case dwarf::DW_LNS_negate_stmt:
-        case dwarf::DW_LNS_set_basic_block:
-        case dwarf::DW_LNS_const_add_pc:
-        case dwarf::DW_LNS_set_prologue_end:
-        case dwarf::DW_LNS_set_epilogue_begin:
-          break;
+  for (const auto &Op : LineTable.Opcodes) {
+    writeInteger((uint8_t)Op.Opcode, OS, DI.IsLittleEndian);
+    if (Op.Opcode == 0) {
+      encodeULEB128(Op.ExtLen, OS);
+      writeInteger((uint8_t)Op.SubOpcode, OS, DI.IsLittleEndian);
+      switch (Op.SubOpcode) {
+      case dwarf::DW_LNE_set_address:
+        writeVariableSizedInteger(Op.Data, DI.CompileUnits[0].AddrSize, OS,
+                                  DI.IsLittleEndian);
+        break;
+      case dwarf::DW_LNE_set_discriminator:
+        encodeULEB128(Op.Data, OS);
+        break;
+      case dwarf::DW_LNE_define_file:
+        EmitFileEntry(OS, Op.FileEntry);
+        break;
+      case dwarf::DW_LNE_end_sequence:
+        break;
+      default:
+        for (auto OpByte : Op.UnknownOpcodeData)
+          writeInteger((uint8_t)OpByte, OS, DI.IsLittleEndian);
+      }
+    } else if (Op.Opcode < LineTable.OpcodeBase) {
+      switch (Op.Opcode) {
+      case dwarf::DW_LNS_copy:
+      case dwarf::DW_LNS_negate_stmt:
+      case dwarf::DW_LNS_set_basic_block:
+      case dwarf::DW_LNS_const_add_pc:
+      case dwarf::DW_LNS_set_prologue_end:
+      case dwarf::DW_LNS_set_epilogue_begin:
+        break;
 
-        case dwarf::DW_LNS_advance_pc:
-        case dwarf::DW_LNS_set_file:
-        case dwarf::DW_LNS_set_column:
-        case dwarf::DW_LNS_set_isa:
-          encodeULEB128(Op.Data, OS);
-          break;
+      case dwarf::DW_LNS_advance_pc:
+      case dwarf::DW_LNS_set_file:
+      case dwarf::DW_LNS_set_column:
+      case dwarf::DW_LNS_set_isa:
+        encodeULEB128(Op.Data, OS);
+        break;
 
-        case dwarf::DW_LNS_advance_line:
-          encodeSLEB128(Op.SData, OS);
-          break;
+      case dwarf::DW_LNS_advance_line:
+        encodeSLEB128(Op.SData, OS);
+        break;
 
-        case dwarf::DW_LNS_fixed_advance_pc:
-          writeInteger((uint16_t)Op.Data, OS, DI.IsLittleEndian);
-          break;
+      case dwarf::DW_LNS_fixed_advance_pc:
+        writeInteger((uint16_t)Op.Data, OS, DI.IsLittleEndian);
+        break;
 
-        default:
-          for (auto OpData : Op.StandardOpcodeData) {
-            encodeULEB128(OpData, OS);
-          }
+      default:
+        for (auto OpData : Op.StandardOpcodeData) {
+          encodeULEB128(OpData, OS);
         }
       }
     }
-    // XXX BINARYEN Write to the actual stream, with the proper size.
-    // We assume for now that the length fits in 32 bits.
-    size_t Size = OS.str().size();
-    if (Size >= UINT32_MAX) {
-      llvm_unreachable("Table is too big");
-    }
-    if (computedLengths) {
-      computedLengths->push_back(Size);
-    }
-    writeInteger((uint32_t)Size, RealOS, DI.IsLittleEndian);
-    RealOS << OS.str();
   }
+  OS.flush();
+  if (Buffer.size() >= UINT32_MAX)
+    llvm_unreachable("Table is too big");
+  return Buffer;
 }
 
 void DWARFYAML::EmitDebugLine(raw_ostream &RealOS, const DWARFYAML::Data &DI) {
-  EmitDebugLineInternal(RealOS, DI, nullptr);
-}
-
-void DWARFYAML::ComputeDebugLine(Data &DI,
-                                 std::vector<size_t>& computedLengths) {
-  // TODO: Avoid writing out the data, or at least cache it so we don't need to
-  //       do it again later.
-  std::string buffer;
-  llvm::raw_string_ostream tempStream(buffer);
-  EmitDebugLineInternal(tempStream, DI, &computedLengths);
+  for (const auto &Table : DI.DebugLines) {
+    auto Write = [&](StringRef Bytes) {
+      writeInteger((uint32_t)Bytes.size(), RealOS, DI.IsLittleEndian);
+      RealOS << Bytes;
+    };
+    if (Table.Encoded.empty())
+      Write(EncodeLineTable(Table, DI));
+    else
+      Write(Table.Encoded);
+  }
 }
 
 using EmitFuncType = void (*)(raw_ostream &, const DWARFYAML::Data &);

@@ -786,20 +786,22 @@ static void parallelFor(size_t count, F update, size_t batch = 1) {
 // Update debug lines, and update the locationUpdater with debug line offset
 // changes so we can update offsets into the debug line section.
 static void updateDebugLines(llvm::DWARFYAML::Data& data,
-                             LocationUpdater& locationUpdater) {
+                             LocationUpdater& locationUpdater,
+                             bool is64) {
+  std::vector<size_t> computedLengths(data.DebugLines.size());
   parallelFor(data.DebugLines.size(), [&](size_t index) {
     auto& table = data.DebugLines[index];
     uint32_t sequenceId = 0;
     // Parse the original opcodes and emit new ones.
     LineState state(table, sequenceId);
     // All the addresses we need to write out.
-    std::vector<uint64_t> newRows;
-    std::unordered_map<uint64_t, LineState> rowStates;
+    std::vector<LineState> newRows;
+    std::unordered_map<uint64_t, size_t> rowIndices;
     // If the address was zeroed out, we must omit the entire range (we could
     // also leave it unchanged, so that the debugger ignores it based on the
     // initial zero; but it's easier and better to just not emit it at all).
     bool omittingRange = false;
-    for (auto& opcode : table.Opcodes) {
+    llvm::DWARFYAML::ReadLineOpcodes(table, [&](auto& opcode) {
       // Update the state, and check if we have a new row to emit.
       if (state.startsNewRange(opcode)) {
         omittingRange = false;
@@ -812,7 +814,7 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           if (state.endSequence)
             sequenceId++;
           state = LineState(table, sequenceId);
-          continue;
+          return;
         }
         // An expression may not exist for this line table item, if we optimized
         // it away.
@@ -839,12 +841,13 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
         if (newAddr && state.needToEmit()) {
           // Deduplicate within a sequence, not across an adjacent end/start.
           uint64_t key = (uint64_t(state.sequenceId) << 32) | newAddr;
-          auto [entry, inserted] = rowStates.insert_or_assign(key, state);
-          if (inserted)
-            newRows.push_back(key);
-          auto& updatedState = entry->second;
-          // The only difference is the address TODO other stuff?
-          updatedState.addr = newAddr;
+          auto [entry, inserted] = rowIndices.emplace(key, newRows.size());
+          if (inserted) {
+            newRows.push_back(state);
+          } else {
+            newRows[entry->second] = state;
+          }
+          newRows[entry->second].addr = newAddr;
         }
         state.resetAfterLine();
         if (opcode.Opcode == 0 &&
@@ -856,27 +859,25 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           state = LineState(table, sequenceId);
         }
       }
-    }
+    });
     // Sort the new addresses (which may be substantially different from the
     // original layout after optimization).
-    std::sort(newRows.begin(), newRows.end(), [&](uint64_t a, uint64_t b) {
-      const auto& left = rowStates.at(a);
-      const auto& right = rowStates.at(b);
+    auto byAddress = [](const LineState& left, const LineState& right) {
       if (left.addr != right.addr)
         return left.addr < right.addr;
       if (left.endSequence != right.endSequence)
         return left.endSequence;
       return left.sequenceId < right.sequenceId;
-    });
+    };
+    std::sort(newRows.begin(), newRows.end(), byAddress);
     // Emit a new line table.
     {
-      std::vector<llvm::DWARFYAML::LineTableOpcode> newOpcodes;
       for (size_t i = 0; i < newRows.size(); i++) {
-        LineState state = rowStates.at(newRows[i]);
+        LineState state = newRows[i];
         assert(state.needToEmit());
         LineState lastState(table, -1);
         if (i != 0) {
-          lastState = rowStates.at(newRows[i - 1]);
+          lastState = newRows[i - 1];
           // If the last line is in another sequence, clear the old state, as
           // there is nothing to diff to.
           if (lastState.sequenceId != state.sequenceId ||
@@ -887,19 +888,22 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
         lastState.resetAfterLine();
         // This line ends a sequence if there is no next line after it, or if
         // the next line is in a different sequence.
-        bool endSequence =
-          state.endSequence || i + 1 == newRows.size() ||
-          rowStates.at(newRows[i + 1]).sequenceId != state.sequenceId;
-        state.emitDiff(lastState, newOpcodes, table, endSequence);
+        bool endSequence = state.endSequence || i + 1 == newRows.size() ||
+                           newRows[i + 1].sequenceId != state.sequenceId;
+        state.emitDiff(lastState, table.Opcodes, table, endSequence);
       }
-      table.Opcodes.swap(newOpcodes);
+    }
+    // Measure and emit in the same pass. If lowering changes the address
+    // width or the length field, keep the opcodes for re-encoding after layout.
+    auto encoded = llvm::DWARFYAML::EncodeLineTable(table, data);
+    computedLengths[index] = encoded.size();
+    if (!data.CompileUnits.empty() &&
+        data.CompileUnits.front().AddrSize == (is64 ? 8 : 4) &&
+        !table.Length.isDWARF64()) {
+      table.Encoded = std::move(encoded);
+      std::vector<llvm::DWARFYAML::LineTableOpcode>().swap(table.Opcodes);
     }
   });
-  // After updating the contents, run the emitter in order to update the
-  // lengths of each section. We will use that to update offsets into the
-  // debug_line section.
-  std::vector<size_t> computedLengths;
-  llvm::DWARFYAML::ComputeDebugLine(data, computedLengths);
   BinaryLocation newLocation = 0;
   for (size_t i = 0; i < data.DebugLines.size(); i++) {
     auto& table = data.DebugLines[i];
@@ -1446,9 +1450,8 @@ static auto relocateDWARFSections(Module& wasm,
 
   LocationUpdater locationUpdater(wasm, newLocations);
 
-  updateDebugLines(data, locationUpdater);
-
   bool is64 = wasm.memories.size() > 0 ? wasm.memories[0]->is64() : false;
+  updateDebugLines(data, locationUpdater, is64);
   updateCompileUnits(info, data, locationUpdater, is64);
 
   updateRanges(data, locationUpdater);

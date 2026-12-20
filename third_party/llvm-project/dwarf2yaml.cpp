@@ -367,7 +367,7 @@ void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
       continue;
     if (auto StmtOffset =
             dwarf::toSectionOffset(CUDIE.find(dwarf::DW_AT_stmt_list))) {
-      DWARFYAML::LineTable DebugLines;
+      DWARFYAML::LineTable DebugLines = {};
       DataExtractor LineData(DCtx.getDWARFObj().getLineSection().Data,
                              DCtx.isLittleEndian(), CU->getAddressByteSize());
       uint64_t Offset = *StmtOffset;
@@ -411,65 +411,77 @@ void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
 
       const uint64_t LineEnd =
           LineTableLength + *StmtOffset + SizeOfPrologueLength;
-      while (Offset < LineEnd) {
-        DWARFYAML::LineTableOpcode NewOp = {};
-        NewOp.Opcode = (dwarf::LineNumberOps)LineData.getU8(&Offset);
-        if (NewOp.Opcode == 0) {
-          auto StartExt = Offset;
-          NewOp.ExtLen = LineData.getULEB128(&Offset);
-          NewOp.SubOpcode =
-              (dwarf::LineNumberExtendedOps)LineData.getU8(&Offset);
-          switch (NewOp.SubOpcode) {
-          case dwarf::DW_LNE_set_address:
-            NewOp.Data = LineData.getAddress(&Offset);
-            break;
-          case dwarf::DW_LNE_set_discriminator:
-            NewOp.Data = LineData.getULEB128(&Offset);
-            break;
-          case dwarf::DW_LNE_define_file:
-            dumpFileEntry(LineData, Offset, NewOp.FileEntry);
-            break;
-          case dwarf::DW_LNE_end_sequence:
-            break;
-          default:
-            while (Offset < StartExt + NewOp.ExtLen)
-              NewOp.UnknownOpcodeData.push_back(LineData.getU8(&Offset));
-          }
-        } else if (NewOp.Opcode < DebugLines.OpcodeBase) {
-          switch (NewOp.Opcode) {
-          case dwarf::DW_LNS_copy:
-          case dwarf::DW_LNS_negate_stmt:
-          case dwarf::DW_LNS_set_basic_block:
-          case dwarf::DW_LNS_const_add_pc:
-          case dwarf::DW_LNS_set_prologue_end:
-          case dwarf::DW_LNS_set_epilogue_begin:
-            break;
-
-          case dwarf::DW_LNS_advance_pc:
-          case dwarf::DW_LNS_set_file:
-          case dwarf::DW_LNS_set_column:
-          case dwarf::DW_LNS_set_isa:
-            NewOp.Data = LineData.getULEB128(&Offset);
-            break;
-
-          case dwarf::DW_LNS_advance_line:
-            NewOp.SData = LineData.getSLEB128(&Offset);
-            break;
-
-          case dwarf::DW_LNS_fixed_advance_pc:
-            NewOp.Data = LineData.getU16(&Offset);
-            break;
-
-          default:
-            for (uint8_t i = 0;
-                 i < DebugLines.StandardOpcodeLengths[NewOp.Opcode - 1]; ++i)
-              NewOp.StandardOpcodeData.push_back(LineData.getULEB128(&Offset));
-          }
-        }
-        DebugLines.Opcodes.push_back(std::move(NewOp));
-      }
+      if (LineEnd > LineData.getData().size())
+        report_fatal_error("truncated DWARF line table");
+      DebugLines.InputProgram = LineData.getData().slice(Offset, LineEnd);
+      DebugLines.InputAddrSize = CU->getAddressByteSize();
       Y.DebugLines.push_back(std::move(DebugLines));
     }
+  }
+}
+
+void DWARFYAML::ReadLineOpcodes(const LineTable &DebugLines,
+                                function_ref<void(LineTableOpcode &)> Visit) {
+  DataExtractor LineData(DebugLines.InputProgram, /*IsLittleEndian=*/true,
+                         DebugLines.InputAddrSize);
+  uint64_t Offset = 0;
+  while (Offset < DebugLines.InputProgram.size()) {
+    DWARFYAML::LineTableOpcode NewOp = {};
+    NewOp.Opcode = (dwarf::LineNumberOps)LineData.getU8(&Offset);
+    if (NewOp.Opcode == 0) {
+      auto StartExt = Offset;
+      NewOp.ExtLen = LineData.getULEB128(&Offset);
+      NewOp.SubOpcode = (dwarf::LineNumberExtendedOps)LineData.getU8(&Offset);
+      switch (NewOp.SubOpcode) {
+      case dwarf::DW_LNE_set_address:
+        NewOp.Data = LineData.getAddress(&Offset);
+        break;
+      case dwarf::DW_LNE_set_discriminator:
+        NewOp.Data = LineData.getULEB128(&Offset);
+        break;
+      case dwarf::DW_LNE_define_file:
+        dumpFileEntry(LineData, Offset, NewOp.FileEntry);
+        break;
+      case dwarf::DW_LNE_end_sequence:
+        break;
+      default:
+        if (NewOp.ExtLen > DebugLines.InputProgram.size() - StartExt)
+          report_fatal_error("truncated extended DWARF line opcode");
+        while (Offset < StartExt + NewOp.ExtLen)
+          NewOp.UnknownOpcodeData.push_back(LineData.getU8(&Offset));
+      }
+    } else if (NewOp.Opcode < DebugLines.OpcodeBase) {
+      switch (NewOp.Opcode) {
+      case dwarf::DW_LNS_copy:
+      case dwarf::DW_LNS_negate_stmt:
+      case dwarf::DW_LNS_set_basic_block:
+      case dwarf::DW_LNS_const_add_pc:
+      case dwarf::DW_LNS_set_prologue_end:
+      case dwarf::DW_LNS_set_epilogue_begin:
+        break;
+
+      case dwarf::DW_LNS_advance_pc:
+      case dwarf::DW_LNS_set_file:
+      case dwarf::DW_LNS_set_column:
+      case dwarf::DW_LNS_set_isa:
+        NewOp.Data = LineData.getULEB128(&Offset);
+        break;
+
+      case dwarf::DW_LNS_advance_line:
+        NewOp.SData = LineData.getSLEB128(&Offset);
+        break;
+
+      case dwarf::DW_LNS_fixed_advance_pc:
+        NewOp.Data = LineData.getU16(&Offset);
+        break;
+
+      default:
+        for (uint8_t i = 0;
+             i < DebugLines.StandardOpcodeLengths[NewOp.Opcode - 1]; ++i)
+          NewOp.StandardOpcodeData.push_back(LineData.getULEB128(&Offset));
+      }
+    }
+    Visit(NewOp);
   }
 }
 
