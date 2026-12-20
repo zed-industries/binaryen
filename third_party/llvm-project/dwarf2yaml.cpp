@@ -339,6 +339,13 @@ void dumpDebugInfo(DWARFContext &DCtx, DWARFYAML::Data &Y) {
               break;
             }
           } while (indirect);
+          // Use the value we will relocate, not a second CUDIE.find() that
+          // assumes identical abbreviation-code ULEB widths in both sections.
+          if (NewUnit.Entries.empty() && AttrSpec.Attr == dwarf::DW_AT_stmt_list) {
+            Y.DebugLines.emplace_back();
+            Y.DebugLines.back().Position = NewValue.Value;
+            Y.DebugLines.back().InputAddrSize = NewUnit.AddrSize;
+          }
           NewEntry.Values.push_back(std::move(NewValue));
         }
       }
@@ -361,62 +368,52 @@ bool dumpFileEntry(DataExtractor &Data, uint64_t &Offset,
 }
 
 void dumpDebugLines(DWARFContext &DCtx, DWARFYAML::Data &Y) {
-  for (const auto &CU : DCtx.compile_units()) {
-    auto CUDIE = CU->getUnitDIE();
-    if (!CUDIE)
-      continue;
-    if (auto StmtOffset =
-            dwarf::toSectionOffset(CUDIE.find(dwarf::DW_AT_stmt_list))) {
-      DWARFYAML::LineTable DebugLines = {};
-      DataExtractor LineData(DCtx.getDWARFObj().getLineSection().Data,
-                             DCtx.isLittleEndian(), CU->getAddressByteSize());
-      uint64_t Offset = *StmtOffset;
-      DebugLines.Position = Offset;
+  for (auto &DebugLines : Y.DebugLines) {
+    DataExtractor LineData(DCtx.getDWARFObj().getLineSection().Data,
+                           DCtx.isLittleEndian(), DebugLines.InputAddrSize);
+    uint64_t Offset = DebugLines.Position;
 
-      dumpInitialLength(LineData, Offset, DebugLines.Length);
-      uint64_t LineTableLength = DebugLines.Length.getLength();
-      uint64_t SizeOfPrologueLength = DebugLines.Length.isDWARF64() ? 8 : 4;
-      DebugLines.Version = LineData.getU16(&Offset);
-      DebugLines.PrologueLength =
-          LineData.getUnsigned(&Offset, SizeOfPrologueLength);
-      const uint64_t EndPrologue = DebugLines.PrologueLength + Offset;
+    dumpInitialLength(LineData, Offset, DebugLines.Length);
+    uint64_t LineTableLength = DebugLines.Length.getLength();
+    uint64_t SizeOfPrologueLength = DebugLines.Length.isDWARF64() ? 8 : 4;
+    DebugLines.Version = LineData.getU16(&Offset);
+    DebugLines.PrologueLength =
+        LineData.getUnsigned(&Offset, SizeOfPrologueLength);
+    const uint64_t EndPrologue = DebugLines.PrologueLength + Offset;
 
-      DebugLines.MinInstLength = LineData.getU8(&Offset);
-      if (DebugLines.Version >= 4)
-        DebugLines.MaxOpsPerInst = LineData.getU8(&Offset);
-      DebugLines.DefaultIsStmt = LineData.getU8(&Offset);
-      DebugLines.LineBase = LineData.getU8(&Offset);
-      DebugLines.LineRange = LineData.getU8(&Offset);
-      DebugLines.OpcodeBase = LineData.getU8(&Offset);
+    DebugLines.MinInstLength = LineData.getU8(&Offset);
+    if (DebugLines.Version >= 4)
+      DebugLines.MaxOpsPerInst = LineData.getU8(&Offset);
+    DebugLines.DefaultIsStmt = LineData.getU8(&Offset);
+    DebugLines.LineBase = LineData.getU8(&Offset);
+    DebugLines.LineRange = LineData.getU8(&Offset);
+    DebugLines.OpcodeBase = LineData.getU8(&Offset);
 
-      DebugLines.StandardOpcodeLengths.reserve(DebugLines.OpcodeBase - 1);
-      for (uint8_t i = 1; i < DebugLines.OpcodeBase; ++i)
-        DebugLines.StandardOpcodeLengths.push_back(LineData.getU8(&Offset));
+    DebugLines.StandardOpcodeLengths.reserve(DebugLines.OpcodeBase - 1);
+    for (uint8_t i = 1; i < DebugLines.OpcodeBase; ++i)
+      DebugLines.StandardOpcodeLengths.push_back(LineData.getU8(&Offset));
 
-      while (Offset < EndPrologue) {
-        StringRef Dir = LineData.getCStr(&Offset);
-        if (!Dir.empty())
-          DebugLines.IncludeDirs.push_back(Dir);
-        else
-          break;
-      }
-
-      while (Offset < EndPrologue) {
-        DWARFYAML::File TmpFile;
-        if (dumpFileEntry(LineData, Offset, TmpFile))
-          DebugLines.Files.push_back(TmpFile);
-        else
-          break;
-      }
-
-      const uint64_t LineEnd =
-          LineTableLength + *StmtOffset + SizeOfPrologueLength;
-      if (LineEnd > LineData.getData().size())
-        report_fatal_error("truncated DWARF line table");
-      DebugLines.InputProgram = LineData.getData().slice(Offset, LineEnd);
-      DebugLines.InputAddrSize = CU->getAddressByteSize();
-      Y.DebugLines.push_back(std::move(DebugLines));
+    while (Offset < EndPrologue) {
+      StringRef Dir = LineData.getCStr(&Offset);
+      if (!Dir.empty())
+        DebugLines.IncludeDirs.push_back(Dir);
+      else
+        break;
     }
+
+    while (Offset < EndPrologue) {
+      DWARFYAML::File TmpFile;
+      if (dumpFileEntry(LineData, Offset, TmpFile))
+        DebugLines.Files.push_back(TmpFile);
+      else
+        break;
+    }
+
+    const uint64_t LineEnd =
+        LineTableLength + DebugLines.Position + SizeOfPrologueLength;
+    if (LineEnd > LineData.getData().size())
+      report_fatal_error("truncated DWARF line table");
+    DebugLines.InputProgram = LineData.getData().slice(Offset, LineEnd);
   }
 }
 

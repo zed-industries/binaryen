@@ -1,3 +1,4 @@
+import os
 import re
 import struct
 
@@ -7,6 +8,29 @@ from .test_dwarf_relocation import custom, number, read_uleb, section, sections,
 
 
 class DWARFLocationTest(utils.BinaryenTestCase):
+    def relocate_lines(self, module, *args, error=None):
+        with open('lines.wasm', 'wb') as stream:
+            stream.write(module)
+        result = shared.run_process(
+            shared.WASM_OPT + ['lines.wasm', '-g', *args, '-o', 'lines-out.wasm'],
+            env=dict(os.environ, BINARYEN_CORES='4'), timeout=15,
+            capture_output=True, check=error is None)
+        if error:
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr, f'Fatal: {error}\n')
+            return
+        with open('lines-out.wasm', 'rb') as stream:
+            return sections(stream.read())
+
+    def test_padded_die_uses_decoded_statement_list(self):
+        # The first DIE's padded abbreviation is one byte wider than in
+        # .debug_abbrev. Starting its producer string one byte early misreads
+        # '(' as stmt_list 40, the offset of the *second* line table.
+        output = self.relocate_lines(line_module(padded=True), '-Os')
+        self.assertEqual(output['.debug_info'], sections(line_module())['.debug_info'])
+        self.assertEqual(output['.debug_line'], sections(line_module())['.debug_line'])
+
     def test_adjacent_sequences_keep_their_shared_end_and_start(self):
         module = source_module(False, 0)
         data = sections(module)
@@ -84,6 +108,38 @@ class DWARFLocationTest(utils.BinaryenTestCase):
                             break
                         location = None if 'end_sequence' in flags else (int(line), int(column))
                     self.assertEqual(location, (42, 7))
+
+
+def line_module(*, padded=False, program=None, addr_size=4):
+    # Two compilation units ensure the line programs can run on workers.
+    prologue = bytes([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0])
+    address = bytes([0, 1 + addr_size, 2]) + (3).to_bytes(addr_size, 'little')
+    end = b'\0\x01\x01'
+    if program is None:
+        program = address + end
+
+    def table(opcodes):
+        data = struct.pack('<HI', 4, len(prologue)) + prologue + opcodes
+        return struct.pack('<I', len(data)) + data
+
+    first = table(program)
+    lines = first + table(address + b'\x03\x09' + end)
+
+    def unit(code, offset):
+        data = struct.pack('<HIB', 4, 0, addr_size) + code + b'(\0' + struct.pack('<I', offset)
+        return struct.pack('<I', len(data)) + data
+
+    info = unit(b'\x81\0' if padded else b'\x01', 0) + unit(b'\x01', len(first))
+    abbrev = bytes([1, 0x11, 0, 0x25, 8, 0x10, 0x17, 0, 0, 0])
+    return (b'\0asm\x01\0\0\0'
+            + section(1, b'\x01\x60\x01\x7f\x01\x7f')
+            + section(3, b'\x01\0')
+            + (section(5, b'\x01\x04\0') if addr_size == 8 else b'')
+            + section(7, b'\x01\x01f\0\0')
+            + section(10, b'\x01\x04\0\x20\0\x0b')
+            + custom('.debug_abbrev', abbrev)
+            + custom('.debug_info', info)
+            + custom('.debug_line', lines))
 
 
 def source_module(cold, padding):
