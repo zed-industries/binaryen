@@ -253,9 +253,9 @@ public:
   // returns how many bytes were written
   size_t writeAt(size_t i, U32LEB x) { return x.writeAt(this, i); }
 
-  template<typename T> void writeTo(T& o) {
-    for (auto c : *this) {
-      o << c;
+  template<typename T> void writeTo(T& o) const {
+    if (!empty()) {
+      o.write(reinterpret_cast<const char*>(data()), size());
     }
   }
 
