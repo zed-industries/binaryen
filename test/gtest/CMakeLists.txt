@@ -42,6 +42,10 @@ set(unittest_SOURCES
   source-map.cpp
 )
 
+if(BUILD_LLVM_DWARF)
+  list(APPEND unittest_SOURCES dwarf.cpp)
+endif()
+
 if(BUILD_FUZZTEST)
   set(unittest_SOURCES ${unittest_SOURCES} type-domains.cpp)
 endif()

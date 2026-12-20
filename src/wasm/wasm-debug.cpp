@@ -678,7 +678,10 @@ struct LocationUpdater {
     auto info = oldExprAddrMap.getDelimiter(oldAddr);
     if (info.expr) {
       auto iter = newLocations.delimiters.find(info.expr);
-      if (iter != newLocations.delimiters.end()) {
+      // A removed catch may leave fewer delimiters. Even const indexing a
+      // ZeroInitSmallVector past its end would resize shared worker input.
+      if (iter != newLocations.delimiters.end() &&
+          info.id < iter->second.size()) {
         return iter->second[info.id];
       }
     }
