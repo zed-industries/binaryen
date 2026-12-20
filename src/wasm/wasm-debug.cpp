@@ -21,6 +21,8 @@
 
 #include <map>
 
+#include "support/threads.h"
+
 #ifdef __clang__
 // DWARFEmitter.h transitively includes llvm/ADT/iterator.h, which uses
 // std::iterator, which is deprecated in C++17. This can trigger a deprecation
@@ -433,7 +435,8 @@ struct AddrExprMap {
     std::ranges::sort(ends, {}, &Instruction::end);
     assert(std::ranges::adjacent_find(starts, {}, &Instruction::start) ==
            starts.end());
-    assert(std::ranges::adjacent_find(ends, {}, &Instruction::end) == ends.end());
+    assert(std::ranges::adjacent_find(ends, {}, &Instruction::end) ==
+           ends.end());
   }
 
   // A DWARF boundary may lie inside an instruction's encoded operands. PCs
@@ -563,18 +566,13 @@ struct LocationUpdater {
   AddrExprMap oldExprAddrMap;
   FuncAddrMap oldFuncAddrMap;
 
-  // Map offsets of location list entries in the debug_loc section to the index
-  // of their compile unit.
-  std::unordered_map<BinaryLocation, size_t> locToUnitMap;
-
   // Map start of line tables in the debug_line section to their new locations.
   std::unordered_map<BinaryLocation, BinaryLocation> debugLineMap;
 
   using OldToNew = std::pair<BinaryLocation, BinaryLocation>;
 
-  // Map of compile unit index => old and new base offsets (i.e., in the
-  // original binary and in the new one).
-  std::unordered_map<size_t, OldToNew> compileUnitBases;
+  // Map each .debug_loc list offset to its compile unit's old and new bases.
+  std::unordered_map<BinaryLocation, OldToNew> locBases;
 
   // TODO: for memory efficiency, we may want to do this in a streaming manner,
   //       binary to binary, without YAML IR.
@@ -739,14 +737,8 @@ struct LocationUpdater {
 
   // Given an offset in .debug_loc, get the old and new compile unit bases.
   OldToNew getCompileUnitBasesForLoc(size_t offset) const {
-    if (!locToUnitMap.contains(offset)) {
-      // There is no compile unit for this loc. It doesn't matter what we set
-      // here.
-      return OldToNew{0, 0};
-    }
-    auto index = locToUnitMap.at(offset);
-    auto iter = compileUnitBases.find(index);
-    if (iter != compileUnitBases.end()) {
+    auto iter = locBases.find(offset);
+    if (iter != locBases.end()) {
       return iter->second;
     }
     return OldToNew{0, 0};
@@ -764,11 +756,37 @@ static bool isTombstone(uint32_t x) {
   return x == 0 || x == uint32_t(-1) || x == uint32_t(-2);
 }
 
+// Tables and units vary widely in size. Let idle workers pick up the next
+// index, keeping layout and cross-unit references in their original order.
+template<typename F>
+static void parallelFor(size_t count, F update, size_t batch = 1) {
+  if (count <= batch) {
+    for (size_t i = 0; i < count; ++i) {
+      update(i);
+    }
+    return;
+  }
+  auto* pool = ThreadPool::get();
+  std::atomic<size_t> next{0};
+  std::vector<std::function<ThreadWorkState()>> workers(pool->size(), [&]() {
+    auto start = next.fetch_add(batch, std::memory_order_relaxed);
+    if (start >= count) {
+      return ThreadWorkState::Finished;
+    }
+    for (auto i = start; i < std::min(start + batch, count); ++i) {
+      update(i);
+    }
+    return ThreadWorkState::More;
+  });
+  pool->work(workers);
+}
+
 // Update debug lines, and update the locationUpdater with debug line offset
 // changes so we can update offsets into the debug line section.
 static void updateDebugLines(llvm::DWARFYAML::Data& data,
                              LocationUpdater& locationUpdater) {
-  for (auto& table : data.DebugLines) {
+  parallelFor(data.DebugLines.size(), [&](size_t index) {
+    auto& table = data.DebugLines[index];
     uint32_t sequenceId = 0;
     // Parse the original opcodes and emit new ones.
     LineState state(table, sequenceId);
@@ -874,7 +892,7 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
       }
       table.Opcodes.swap(newOpcodes);
     }
-  }
+  });
   // After updating the contents, run the emitter in order to update the
   // lengths of each section. We will use that to update offsets into the
   // debug_line section.
@@ -904,14 +922,17 @@ static void iterContextAndYAML(const T& contextList, U& yamlList, W func) {
   assert(yamlValue == yamlList.end());
 }
 
-// Updates a YAML entry from a DWARF DIE. Also updates LocationUpdater
-// associating each .debug_loc entry with the base address of its corresponding
-// compilation unit.
+struct UnitLocations {
+  LocationUpdater::OldToNew bases{};
+  std::vector<BinaryLocation> offsets;
+};
+
+// Update a YAML entry and collect references to .debug_loc in this unit.
 static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
                       llvm::DWARFYAML::Entry& yamlEntry,
                       const llvm::DWARFAbbreviationDeclaration* abbrevDecl,
-                      LocationUpdater& locationUpdater,
-                      size_t compileUnitIndex) {
+                      const LocationUpdater& locationUpdater,
+                      UnitLocations& locations) {
   auto tag = DIE.getTag();
   // Pairs of low/high_pc require some special handling, as the high
   // may be an offset relative to the low. First, process everything but
@@ -935,8 +956,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           newValue = locationUpdater.getNewFuncStart(oldValue);
           // Per the DWARF spec, "The base address of a compile unit is
           // defined as the value of the DW_AT_low_pc attribute, if present."
-          locationUpdater.compileUnitBases[compileUnitIndex] =
-            LocationUpdater::OldToNew{oldValue, newValue};
+          locations.bases = {oldValue, newValue};
         } else if (tag == llvm::dwarf::DW_TAG_subprogram) {
           newValue = locationUpdater.getNewFuncStart(oldValue);
         } else {
@@ -952,8 +972,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           locationUpdater.getNewDebugLineLocation(yamlValue.Value);
       } else if (attr == llvm::dwarf::DW_AT_location &&
                  attrSpec.Form == llvm::dwarf::DW_FORM_sec_offset) {
-        BinaryLocation locOffset = yamlValue.Value;
-        locationUpdater.locToUnitMap[locOffset] = compileUnitIndex;
+        locations.offsets.push_back(yamlValue.Value);
       }
     });
   // Next, process the high_pcs.
@@ -1002,38 +1021,35 @@ static void updateCompileUnits(const BinaryenDWARFInfo& info,
                                llvm::DWARFYAML::Data& yaml,
                                LocationUpdater& locationUpdater,
                                bool is64) {
-  // The context has the high-level information we need, and the YAML is where
-  // we write changes. First, iterate over the compile units.
-  size_t compileUnitIndex = 0;
-  iterContextAndYAML(
-    info.context->compile_units(),
-    yaml.CompileUnits,
-    [&](const std::unique_ptr<llvm::DWARFUnit>& CU,
-        llvm::DWARFYAML::Unit& yamlUnit) {
-      // Our Memory64Lowering pass may change the "architecture" of the DWARF
-      // data. AddrSize will cause all DW_AT_low_pc to be written as 32/64-bit.
-      auto NewAddrSize = is64 ? 8 : 4;
-      if (NewAddrSize != yamlUnit.AddrSize) {
-        yamlUnit.AddrSize = NewAddrSize;
-        yamlUnit.AddrSizeChanged = true;
-      }
-      // Process the DIEs in each compile unit.
-      iterContextAndYAML(
-        CU->dies(),
-        yamlUnit.Entries,
-        [&](const llvm::DWARFDebugInfoEntry& DIE,
-            llvm::DWARFYAML::Entry& yamlEntry) {
-          // Process the entries in each relevant DIE, looking for attributes to
-          // change.
-          auto abbrevDecl = DIE.getAbbreviationDeclarationPtr();
-          if (abbrevDecl) {
-            // This is relevant; look for things to update.
-            updateDIE(
-              DIE, yamlEntry, abbrevDecl, locationUpdater, compileUnitIndex);
-          }
-        });
-      compileUnitIndex++;
-    });
+  // Materialize the ranges on the caller: LLVM's dies() can parse lazily.
+  using DIEs = decltype(std::declval<llvm::DWARFUnit&>().dies());
+  std::vector<DIEs> dies;
+  for (auto& unit : info.context->compile_units()) {
+    dies.push_back(unit->dies());
+  }
+  assert(dies.size() == yaml.CompileUnits.size());
+  std::vector<UnitLocations> locations(dies.size());
+  parallelFor(dies.size(), [&](size_t i) {
+    auto& unit = yaml.CompileUnits[i];
+    // Memory64Lowering may change the width of DW_AT_low_pc.
+    auto newAddrSize = is64 ? 8 : 4;
+    if (newAddrSize != unit.AddrSize) {
+      unit.AddrSize = newAddrSize;
+      unit.AddrSizeChanged = true;
+    }
+    iterContextAndYAML(
+      dies[i], unit.Entries, [&](const auto& die, auto& entry) {
+        if (auto* abbrev = die.getAbbreviationDeclarationPtr()) {
+          updateDIE(die, entry, abbrev, locationUpdater, locations[i]);
+        }
+      });
+  });
+  // Preserve the serial traversal's last-unit-wins rule for shared offsets.
+  for (auto& unit : locations) {
+    for (auto offset : unit.offsets) {
+      locationUpdater.locBases[offset] = unit.bases;
+    }
+  }
 }
 
 static void updateRanges(llvm::DWARFYAML::Data& yaml,
@@ -1050,10 +1066,8 @@ static void updateRanges(llvm::DWARFYAML::Data& yaml,
       return false;
     });
   }
-  // In each range section, try to update the start and end. If we no longer
-  // have something to map them to, we must skip that part.
-  size_t skip = 0;
-  for (size_t i = 0; i < yaml.Ranges.size(); i++) {
+  // Unlike location lists, each range can be rewritten independently.
+  auto updateRange = [&](size_t i) {
     auto& range = yaml.Ranges[i];
     BinaryLocation oldStart = range.Start, oldEnd = range.End, newStart = 0,
                    newEnd = 0;
@@ -1081,10 +1095,10 @@ static void updateRanges(llvm::DWARFYAML::Data& yaml,
       // longer contiguous. We should check that, and possibly split/merge
       // the range. Or, we may need to have tracking in the IR for this.
     }
-    auto& writtenRange = yaml.Ranges[i - skip];
-    writtenRange.Start = newStart;
-    writtenRange.End = newEnd;
-  }
+    range.Start = newStart;
+    range.End = newEnd;
+  };
+  parallelFor(yaml.Ranges.size(), updateRange, 256);
 }
 
 // A location that is ignoreable, i.e., not a special value like 0 or -1 (which

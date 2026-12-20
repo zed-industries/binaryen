@@ -9,6 +9,20 @@ from . import utils
 
 
 class DWARFTest(utils.BinaryenTestCase):
+    def test_parallel_relocation_matches_serial_output(self):
+        # zlib has 15 compilation units and line tables. Their relocated
+        # offsets and references must not depend on worker completion order.
+        path = self.input_path(os.path.join('dwarf', 'zlib.wasm'))
+
+        def optimize(cores):
+            shared.run_process(
+                shared.WASM_OPT + [path, '-Os', '-g', '-o', 'relocated.wasm'],
+                env=dict(os.environ, BINARYEN_CORES=str(cores)))
+            with open('relocated.wasm', 'rb') as output:
+                return output.read()
+
+        self.assertEqual(optimize(1), optimize(4))
+
     def test_discriminator_encoding(self):
         # Discriminators use ULEB128, not the target's address width. Keep
         # following opcodes adjacent so an over-read corrupts observable rows.
