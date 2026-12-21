@@ -57,7 +57,7 @@ jobs:
           cp out/bin/{wasm-opt,wasm-as,wasm-dis} "$root/bin/"
           cp LICENSE "$root/"
           for tool in "$root"/bin/*; do
-            test "$("$tool" --version | awk '{print $3}')" = "$VERSION"
+            test "$("$tool" --version)" = "$(basename "$tool") version $VERSION"
             if [[ "$RUNNER_OS" == Linux ]]; then
               ldd "$tool" | tee dependencies.txt
               ! grep -E 'libbinaryen|libstdc\+\+|libgcc_s|not found' dependencies.txt
