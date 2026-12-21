@@ -21,8 +21,13 @@
 
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <tuple>
 
+#include "support/small_vector.h"
 #include "support/threads.h"
 
 #ifdef __clang__
@@ -290,7 +295,7 @@ struct LineState {
            opcode.SubOpcode == llvm::dwarf::DW_LNE_set_address;
   }
 
-  bool needToEmit() {
+  bool needToEmit() const {
     // Zero values imply we can ignore this line.
     // https://github.com/WebAssembly/debugging/issues/9#issuecomment-567720872
     return line != 0 && addr != 0;
@@ -395,6 +400,44 @@ private:
   }
 };
 
+// Tables and units vary widely in size. Let idle workers pick up the next
+// index, keeping layout and cross-unit references in their original order.
+template<typename F>
+static void parallelFor(size_t count, F update, size_t batch = 1) {
+  if (count <= batch) {
+    for (size_t i = 0; i < count; ++i) {
+      update(i);
+    }
+    return;
+  }
+  auto* pool = ThreadPool::get();
+  std::atomic<size_t> next{0};
+  std::exception_ptr failure;
+  std::once_flag failed;
+  std::vector<std::function<ThreadWorkState()>> workers(pool->size(), [&]() {
+    auto start = next.fetch_add(batch, std::memory_order_relaxed);
+    if (start >= count) {
+      return ThreadWorkState::Finished;
+    }
+    try {
+      for (auto i = start; i < std::min(start + batch, count); ++i) {
+        update(i);
+      }
+    } catch (...) {
+      // In particular, THROW_ON_FATAL embedders expect errors on the caller,
+      // not an uncaught exception on a worker thread.
+      std::call_once(failed, [&] { failure = std::current_exception(); });
+      next.store(count, std::memory_order_relaxed);
+      return ThreadWorkState::Finished;
+    }
+    return ThreadWorkState::More;
+  });
+  pool->work(workers);
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
+}
+
 // Represents a mapping of addresses to expressions. We track beginnings and
 // endings of expressions separately, since the end of one (which is one past
 // the end in DWARF notation) overlaps with the beginning of the next, and also
@@ -403,12 +446,53 @@ private:
 struct AddrExprMap {
   struct Instruction {
     BinaryLocation start, end;
-    Expression* expr;
+    // Where the instruction is in the new binary. Zero if it was removed.
+    BinaryLocation nowStart, nowEnd;
+    // Consecutive for instructions that are adjacent in the new binary. An
+    // instruction is ranked if it is still in the function it came from.
+    uint32_t rank;
+  };
+  struct End {
+    BinaryLocation end, nowEnd;
   };
   // We need sorted instruction boundaries for rounding DWARF addresses
   // anyway. Use the same indexes for exact lookups, without allocating two
   // additional hash table nodes per instruction.
-  std::vector<Instruction> starts, ends;
+  std::vector<Instruction> starts;
+  std::vector<End> ends;
+  // The index in starts of the instruction with each rank.
+  static constexpr uint32_t Unranked = -1;
+  std::vector<uint32_t> ranked;
+  // The ranks among each BlockSize consecutive entries of starts. A range
+  // over many instructions that are all still together is the common case,
+  // and need not visit each of them to find that out.
+  struct Ranks {
+    uint32_t min = Unranked, max = 0, count = 0;
+
+    void add(uint32_t rank) {
+      if (rank != Unranked) {
+        min = std::min(min, rank);
+        max = std::max(max, rank);
+        count++;
+      }
+    }
+    void add(const Ranks& other) {
+      if (other.count) {
+        min = std::min(min, other.min);
+        max = std::max(max, other.max);
+        count += other.count;
+      }
+    }
+  };
+  static constexpr size_t BlockSize = 64;
+  std::vector<Ranks> blocks;
+
+  // Instructions that were in one range and are still consecutive.
+  struct Run {
+    const Instruction* first;
+    const Instruction* last;
+    size_t size;
+  };
 
   // Some instructions have delimiter binary locations, like the else and end in
   // and if. Track those separately, including their expression and their id
@@ -420,28 +504,74 @@ struct AddrExprMap {
   };
   std::map<BinaryLocation, DelimiterInfo> delimiterMap;
 
-  // Construct the map from the binaryLocations loaded from the wasm.
-  AddrExprMap(const Module& wasm) {
+  // Construct the map from the binaryLocations loaded from the wasm. Resolve
+  // each instruction's new location once: range updates scan them in bulk.
+  AddrExprMap(const Module& wasm, const BinaryLocations& newLocations) {
+    std::vector<size_t> offsets;
+    offsets.reserve(wasm.functions.size());
     size_t count = 0;
     for (auto& func : wasm.functions) {
+      offsets.push_back(count);
       count += func->expressionLocations.size();
     }
-    starts.reserve(count);
+    if (count > UINT32_MAX) {
+      Fatal() << "too many instructions to update DWARF";
+    }
+    starts.resize(count);
+    ends.resize(count);
+    ranked.resize(count, Unranked);
+    parallelFor(
+      wasm.functions.size(),
+      [&](size_t i) {
+        auto* instruction = starts.data() + offsets[i];
+        auto* end = ends.data() + offsets[i];
+        auto* func = wasm.functions[i].get();
+        BinaryLocations::Span extent{};
+        if (auto now = newLocations.functions.find(func);
+            now != newLocations.functions.end()) {
+          extent = {now->second.start, now->second.end};
+        }
+        std::vector<Instruction*> survivors;
+        for (auto& [expr, span] : func->expressionLocations) {
+          auto now = BinaryLocations::Span{};
+          if (auto* found = newLocations.findExpression(expr)) {
+            now = *found;
+            // Passes can move instructions between functions.
+            if (now.start >= extent.start && now.start < extent.end) {
+              survivors.push_back(instruction);
+            }
+          }
+          *instruction++ = {span.start, span.end, now.start, now.end, Unranked};
+          *end++ = {span.end, now.end};
+        }
+        // The writer can give several instructions one position: some emit
+        // nothing of their own. The map they came from has no order to keep.
+        std::ranges::sort(survivors, [](auto* left, auto* right) {
+          return std::tie(left->nowStart, left->nowEnd, left->start) <
+                 std::tie(right->nowStart, right->nowEnd, right->start);
+        });
+        for (size_t rank = 0; rank < survivors.size(); rank++) {
+          survivors[rank]->rank = offsets[i] + rank;
+        }
+      },
+      64);
     for (auto& func : wasm.functions) {
-      for (auto& [expr, span] : func->expressionLocations) {
-        starts.push_back({span.start, span.end, expr});
-      }
       for (auto& [expr, delim] : func->delimiterLocations) {
         add(expr, delim);
       }
     }
     std::ranges::sort(starts, {}, &Instruction::start);
-    ends = starts;
-    std::ranges::sort(ends, {}, &Instruction::end);
+    std::ranges::sort(ends, {}, &End::end);
+    blocks.resize((count + BlockSize - 1) / BlockSize);
+    for (size_t i = 0; i < count; i++) {
+      if (starts[i].rank != Unranked) {
+        ranked[starts[i].rank] = i;
+        blocks[i / BlockSize].add(starts[i].rank);
+      }
+    }
     assert(std::ranges::adjacent_find(starts, {}, &Instruction::start) ==
            starts.end());
-    assert(std::ranges::adjacent_find(ends, {}, &Instruction::end) ==
-           ends.end());
+    assert(std::ranges::adjacent_find(ends, {}, &End::end) == ends.end());
   }
 
   // A DWARF boundary may lie inside an instruction's encoded operands. PCs
@@ -456,8 +586,7 @@ struct AddrExprMap {
       return address;
     }
     // We are inside a span, so there is at least one end at or after address.
-    auto boundary =
-      std::ranges::lower_bound(ends, address, {}, &Instruction::end)->end;
+    auto boundary = std::ranges::lower_bound(ends, address, {}, &End::end)->end;
     if (next != starts.end()) {
       boundary = std::min(boundary, next->start);
     }
@@ -468,14 +597,126 @@ struct AddrExprMap {
     return boundary;
   }
 
-  Expression* getStart(BinaryLocation addr) const {
+  const Instruction* getStart(BinaryLocation addr) const {
     auto it = std::ranges::lower_bound(starts, addr, {}, &Instruction::start);
-    return it != starts.end() && it->start == addr ? it->expr : nullptr;
+    return it != starts.end() && it->start == addr ? &*it : nullptr;
   }
 
-  Expression* getEnd(BinaryLocation addr) const {
-    auto it = std::ranges::lower_bound(ends, addr, {}, &Instruction::end);
-    return it != ends.end() && it->end == addr ? it->expr : nullptr;
+  const End* getEnd(BinaryLocation addr) const {
+    auto it = std::ranges::lower_bound(ends, addr, {}, &End::end);
+    return it != ends.end() && it->end == addr ? &*it : nullptr;
+  }
+
+  bool hasStartIn(BinaryLocation start, BinaryLocation end) const {
+    auto it = std::ranges::lower_bound(starts, start, {}, &Instruction::start);
+    return it != starts.end() && it->start < end;
+  }
+
+  // The instructions that started in [start, end) and are now inside bounds,
+  // as the runs they form in the new binary. An optimizer can remove any of
+  // them, and can move some of them elsewhere in their function. The run that
+  // holds the earliest of them comes first.
+  SmallVector<Run, 1> getRuns(BinaryLocation start,
+                              BinaryLocation end,
+                              BinaryLocations::Span bounds) const {
+    SmallVector<Run, 1> runs;
+    if (bounds.end <= bounds.start) {
+      return runs;
+    }
+    auto begin =
+      std::ranges::lower_bound(starts, start, {}, &Instruction::start);
+    auto it = std::ranges::lower_bound(
+      begin, starts.end(), std::max(start, end), {}, &Instruction::start);
+    Ranks ranks;
+    for (size_t i = begin - starts.begin(), last = it - starts.begin();
+         i < last;) {
+      if (i % BlockSize == 0 && i + BlockSize <= last) {
+        ranks.add(blocks[i / BlockSize]);
+        i += BlockSize;
+      } else {
+        ranks.add(starts[i++].rank);
+      }
+    }
+    if (!ranks.count) {
+      return runs;
+    }
+    if (ranks.max - ranks.min + 1 == ranks.count) {
+      // They are consecutive, so the ends being inside puts all of them there.
+      auto* first = &starts[ranked[ranks.min]];
+      auto* last = &starts[ranked[ranks.max]];
+      if (isInside(*first, bounds) && isInside(*last, bounds)) {
+        runs.push_back({first, last, ranks.count});
+        return runs;
+      }
+    }
+    size_t count = 0;
+    for (auto member = begin; member != it; ++member) {
+      count += isInside(*member, bounds);
+    }
+    if (!count) {
+      return runs;
+    }
+    std::vector<const Instruction*> members;
+    members.reserve(count);
+    for (auto member = begin; member != it; ++member) {
+      if (isInside(*member, bounds)) {
+        members.push_back(&*member);
+      }
+    }
+    auto earliest = members[0]->rank;
+    std::ranges::sort(members, {}, &Instruction::rank);
+    size_t runStart = 0;
+    size_t lead = 0;
+    for (size_t i = 1; i <= count; i++) {
+      if (i == count || members[i]->rank != members[i - 1]->rank + 1) {
+        if (earliest >= members[runStart]->rank) {
+          lead = runs.size();
+        }
+        runs.push_back({members[runStart], members[i - 1], i - runStart});
+        runStart = i;
+      }
+    }
+    for (; lead > 0; lead--) {
+      std::swap(runs[lead], runs[lead - 1]);
+    }
+    return runs;
+  }
+
+  // The positions that can precede an instruction without reaching another:
+  // from the returned one to its start. Only delimiters lie between them.
+  BinaryLocation getGapBefore(const Instruction& instruction,
+                              BinaryLocations::Span bounds) const {
+    auto* previous = getRanked(instruction.rank - 1, bounds);
+    if (!previous) {
+      return bounds.start;
+    }
+    // The instruction may be nested in the previous one. A delimiter such as
+    // an else can lie between that one's header and it.
+    return previous->nowEnd > instruction.nowStart ? previous->nowStart + 1
+                                                   : previous->nowEnd;
+  }
+
+  struct Gap {
+    // The positions that can follow an instruction without passing another.
+    BinaryLocation first, last;
+    // Where the instruction's own part ends, as far as that is known.
+    BinaryLocation end;
+  };
+  Gap getGapAfter(const Instruction& instruction,
+                  BinaryLocations::Span bounds) const {
+    auto* next = getRanked(instruction.rank + 1, bounds);
+    if (!next) {
+      return {instruction.nowEnd,
+              std::max(instruction.nowEnd, bounds.end),
+              instruction.nowEnd};
+    }
+    if (next->nowStart < instruction.nowEnd) {
+      // The next instruction is nested in this one, whose own part is its
+      // header. Where that ends is not recorded: at the next instruction, or
+      // at a delimiter before it.
+      return {instruction.nowStart + 1, next->nowStart, next->nowStart};
+    }
+    return {instruction.nowEnd, next->nowStart, instruction.nowEnd};
   }
 
   DelimiterInfo getDelimiter(BinaryLocation addr) const {
@@ -487,6 +728,22 @@ struct AddrExprMap {
   }
 
 private:
+  static bool isInside(const Instruction& instruction,
+                       BinaryLocations::Span bounds) {
+    return instruction.rank != Unranked &&
+           instruction.nowStart >= bounds.start &&
+           instruction.nowStart < bounds.end;
+  }
+
+  const Instruction* getRanked(uint32_t rank,
+                               BinaryLocations::Span bounds) const {
+    if (rank >= ranked.size() || ranked[rank] == Unranked) {
+      return nullptr;
+    }
+    auto* instruction = &starts[ranked[rank]];
+    return isInside(*instruction, bounds) ? instruction : nullptr;
+  }
+
   void add(Expression* expr,
            const BinaryLocations::DelimiterLocations& delimiter) {
     for (Index i = 0; i < delimiter.size(); i++) {
@@ -507,9 +764,24 @@ struct FuncAddrMap {
   std::unordered_map<BinaryLocation, Function*> startMap, endMap;
   std::vector<Function*> prologues;
 
+  struct Extent {
+    BinaryLocation start, instructions, end;
+    // The function's span in the new binary. Empty if it was removed.
+    BinaryLocations::Span now;
+  };
+  std::vector<Extent> extents;
+
   // Construct the map from the binaryLocations loaded from the wasm.
-  FuncAddrMap(const Module& wasm) {
+  FuncAddrMap(const Module& wasm, const BinaryLocations& newLocations) {
     for (auto& func : wasm.functions) {
+      auto now = newLocations.functions.find(func.get());
+      extents.push_back(
+        {func->funcLocation.start,
+         func->funcLocation.instructions,
+         func->funcLocation.end,
+         now == newLocations.functions.end()
+           ? BinaryLocations::Span{}
+           : BinaryLocations::Span{now->second.start, now->second.end}});
       startMap[func->funcLocation.start] = func.get();
       startMap[func->funcLocation.declarations] = func.get();
       startMap[func->funcLocation.instructions] = func.get();
@@ -521,6 +793,16 @@ struct FuncAddrMap {
     std::sort(prologues.begin(), prologues.end(), [](auto* a, auto* b) {
       return a->funcLocation.start < b->funcLocation.start;
     });
+    std::ranges::sort(extents, {}, &Extent::start);
+  }
+
+  // The function whose old body contains addr.
+  const Extent* getExtent(BinaryLocation addr) const {
+    auto next = std::ranges::upper_bound(extents, addr, {}, &Extent::start);
+    if (next == extents.begin() || addr >= std::prev(next)->end) {
+      return nullptr;
+    }
+    return &*std::prev(next);
   }
 
   Function* getStart(BinaryLocation addr) const {
@@ -579,23 +861,23 @@ struct LocationUpdater {
   // Map each .debug_loc list offset to its compile unit's old and new bases.
   std::unordered_map<BinaryLocation, OldToNew> locBases;
 
+  // The .debug_ranges entries that were updated along with the DIE they
+  // belong to, which says what they are relative to and what they describe.
+  std::vector<bool> updatedRanges;
+
   // TODO: for memory efficiency, we may want to do this in a streaming manner,
   //       binary to binary, without YAML IR.
 
   LocationUpdater(Module& wasm, const BinaryLocations& newLocations)
-    : wasm(wasm), newLocations(newLocations), oldExprAddrMap(wasm),
-      oldFuncAddrMap(wasm) {}
+    : wasm(wasm), newLocations(newLocations),
+      oldExprAddrMap(wasm, newLocations), oldFuncAddrMap(wasm, newLocations) {}
 
   // Updates an expression's address. If there was never an instruction at that
   // address, or if there was but if that instruction no longer exists, return
   // 0. Otherwise, return the new updated location.
   BinaryLocation getNewExprStart(BinaryLocation oldAddr) const {
-    if (auto* expr = oldExprAddrMap.getStart(oldAddr)) {
-      if (auto* span = newLocations.findExpression(expr)) {
-        return span->start;
-      }
-    }
-    return 0;
+    auto* instruction = oldExprAddrMap.getStart(oldAddr);
+    return instruction ? instruction->nowStart : 0;
   }
 
   bool hasOldExprStart(BinaryLocation oldAddr) const {
@@ -603,12 +885,8 @@ struct LocationUpdater {
   }
 
   BinaryLocation getNewExprEnd(BinaryLocation oldAddr) const {
-    if (auto* expr = oldExprAddrMap.getEnd(oldAddr)) {
-      if (auto* span = newLocations.findExpression(expr)) {
-        return span->end;
-      }
-    }
-    return 0;
+    auto* instruction = oldExprAddrMap.getEnd(oldAddr);
+    return instruction ? instruction->nowEnd : 0;
   }
 
   bool hasOldExprEnd(BinaryLocation oldAddr) const {
@@ -674,6 +952,12 @@ struct LocationUpdater {
     return false;
   }
 
+  // Whether an instruction, a delimiter or an end opcode was at an address.
+  bool hasOldCodeAt(BinaryLocation oldAddr) const {
+    return hasOldExprStart(oldAddr) || hasOldDelimiter(oldAddr) ||
+           hasOldExprEnd(oldAddr + 1) || hasOldFuncEndOpcode(oldAddr);
+  }
+
   BinaryLocation getNewDelimiter(BinaryLocation oldAddr) const {
     auto info = oldExprAddrMap.getDelimiter(oldAddr);
     if (info.expr) {
@@ -732,6 +1016,146 @@ struct LocationUpdater {
     return 0;
   }
 
+  // Where a line row at an address that may not start an instruction is now.
+  BinaryLocation getNewLineBoundary(BinaryLocation oldAddr) const {
+    if (hasOldExprStart(oldAddr)) {
+      return getNewExprStart(oldAddr);
+    }
+    // Test for a function's end address first, as LLVM output appears to
+    // use 1-past-the-end-of-the-function as a location in that function,
+    // and not the next (but the first byte of the next function, which is
+    // ambiguously identical to that value, is used at least in low_pc).
+    if (hasOldFuncEnd(oldAddr)) {
+      return getNewFuncEnd(oldAddr);
+    } else if (hasOldFuncStart(oldAddr)) {
+      return getNewFuncStart(oldAddr);
+    } else if (hasOldDelimiter(oldAddr)) {
+      return getNewDelimiter(oldAddr);
+    } else if (hasOldExprEnd(oldAddr)) {
+      return getNewExprEnd(oldAddr);
+    }
+    return getNewStart(oldAddr);
+  }
+
+  // An optimizer can remove or move the one instruction at a boundary while
+  // the rest of what the boundary delimited survives. So a line row or a
+  // scope follows its surviving instructions, within their function: passes
+  // can move instructions between functions. Its old boundary still decides
+  // which of the delimiters around those instructions it takes in.
+
+  // Where the line row that covered [oldAddr, nextOldAddr) is needed now: at
+  // the start of each run of the instructions it described. Each span ends
+  // where its run does, or at 0 for a row that is placed by its boundary
+  // alone. The first span is the one the row's own address maps to best.
+  SmallVector<BinaryLocations::Span, 1>
+  getNewLineSpans(BinaryLocation oldAddr, BinaryLocation nextOldAddr) const {
+    SmallVector<BinaryLocations::Span, 1> spans;
+    bool isInstruction = hasOldExprStart(oldAddr);
+    // A function can start where the one before it ended. LLVM uses that
+    // address as a location in the earlier function, but a row there that
+    // another follows describes the start of the later one.
+    bool startsFunction =
+      !isInstruction && hasOldFuncStart(oldAddr) && nextOldAddr > oldAddr;
+    auto boundary =
+      startsFunction ? getNewFuncStart(oldAddr) : getNewLineBoundary(oldAddr);
+    bool keepsBoundary = false;
+    if (isInstruction || startsFunction || !hasOldFuncEnd(oldAddr)) {
+      if (auto* function = oldFuncAddrMap.getExtent(oldAddr)) {
+        auto bounds = function->now;
+        for (auto& run : oldExprAddrMap.getRuns(oldAddr, nextOldAddr, bounds)) {
+          auto start = run.first->nowStart;
+          if (boundary >= oldExprAddrMap.getGapBefore(*run.first, bounds) &&
+              boundary <= start) {
+            start = boundary;
+            keepsBoundary = true;
+          }
+          spans.push_back(
+            {start, oldExprAddrMap.getGapAfter(*run.last, bounds).end});
+        }
+      }
+    }
+    // A row with no instruction left has only its boundary. A row for the
+    // start of a function also stays there when its instructions moved.
+    if (!keepsBoundary && (spans.empty() || startsFunction)) {
+      spans.push_back({boundary, 0});
+      for (size_t i = spans.size() - 1; i > 0; i--) {
+        std::swap(spans[i], spans[i - 1]);
+      }
+    }
+    return spans;
+  }
+
+  // Where the scope [oldStart, oldEnd) is now, inside the part of its parent
+  // scope that held it if there is one. One range can describe only one run,
+  // so instructions that moved away from the largest run leave the scope. A
+  // scope whose instructions are all gone is empty, rather than left with
+  // whatever replaced them. If held is given, it is set to how many
+  // instructions the scope still holds.
+  BinaryLocations::Span getNewScope(BinaryLocation oldStart,
+                                    BinaryLocation oldEnd,
+                                    const BinaryLocations::Span* within,
+                                    size_t* held = nullptr) const {
+    if (held) {
+      *held = 0;
+    }
+    auto start = normalizeAddress(oldStart);
+    auto end = normalizeAddress(oldEnd);
+    // getNewStart does not know a function's final end opcode.
+    BinaryLocations::Span boundaries{hasOldFuncEndOpcode(oldStart)
+                                       ? getNewFuncEnd(oldStart)
+                                       : getNewStart(oldStart),
+                                     getNewEnd(oldEnd)};
+    auto* function = oldFuncAddrMap.getExtent(start);
+    // A scope over a whole function body is still over all of it, whatever
+    // became of the instructions. One that is not inside a single function
+    // has no instructions to follow.
+    if (!function || end > function->end ||
+        (start <= function->instructions && end + 1 >= function->end)) {
+      return boundaries;
+    }
+    auto bounds = within ? *within : function->now;
+    auto runs = oldExprAddrMap.getRuns(start, end, bounds);
+    if (runs.empty()) {
+      // A scope that never held an instruction has only its boundaries.
+      if (oldExprAddrMap.hasStartIn(start, end)) {
+        return {};
+      }
+      // It held delimiters, which do not grow. If its boundaries are further
+      // apart now, instructions from elsewhere were moved in between them.
+      if (boundaries.start && end >= start &&
+          boundaries.end > boundaries.start + (end - start)) {
+        boundaries.end = boundaries.start + (end - start);
+      }
+      if (within &&
+          (boundaries.start < within->start || boundaries.end > within->end)) {
+        return {};
+      }
+      return boundaries;
+    }
+    auto* largest = &runs[0];
+    for (auto& run : runs) {
+      if (run.size > largest->size) {
+        largest = &run;
+      }
+    }
+    if (held) {
+      *held = largest->size;
+    }
+    BinaryLocations::Span span{largest->first->nowStart, 0};
+    if (boundaries.start >=
+          oldExprAddrMap.getGapBefore(*largest->first, bounds) &&
+        boundaries.start <= span.start) {
+      span.start = boundaries.start;
+    }
+    auto after = oldExprAddrMap.getGapAfter(*largest->last, bounds);
+    span.end = boundaries.end >= after.first && boundaries.end <= after.last
+                 ? boundaries.end
+                 : after.end;
+    // The last instruction can reach past a parent that ends inside it.
+    span.end = std::min(span.end, bounds.end);
+    return span;
+  }
+
   BinaryLocation getNewDebugLineLocation(BinaryLocation old) const {
     auto it = debugLineMap.find(old);
     if (it == debugLineMap.end()) {
@@ -765,44 +1189,6 @@ static bool isTombstone(uint32_t x) {
   return x == 0 || x == uint32_t(-1) || x == uint32_t(-2);
 }
 
-// Tables and units vary widely in size. Let idle workers pick up the next
-// index, keeping layout and cross-unit references in their original order.
-template<typename F>
-static void parallelFor(size_t count, F update, size_t batch = 1) {
-  if (count <= batch) {
-    for (size_t i = 0; i < count; ++i) {
-      update(i);
-    }
-    return;
-  }
-  auto* pool = ThreadPool::get();
-  std::atomic<size_t> next{0};
-  std::exception_ptr failure;
-  std::once_flag failed;
-  std::vector<std::function<ThreadWorkState()>> workers(pool->size(), [&]() {
-    auto start = next.fetch_add(batch, std::memory_order_relaxed);
-    if (start >= count) {
-      return ThreadWorkState::Finished;
-    }
-    try {
-      for (auto i = start; i < std::min(start + batch, count); ++i) {
-        update(i);
-      }
-    } catch (...) {
-      // In particular, THROW_ON_FATAL embedders expect errors on the caller,
-      // not an uncaught exception on a worker thread.
-      std::call_once(failed, [&] { failure = std::current_exception(); });
-      next.store(count, std::memory_order_relaxed);
-      return ThreadWorkState::Finished;
-    }
-    return ThreadWorkState::More;
-  });
-  pool->work(workers);
-  if (failure) {
-    std::rethrow_exception(failure);
-  }
-}
-
 // Update debug lines, and update the locationUpdater with debug line offset
 // changes so we can update offsets into the debug line section.
 static void updateDebugLines(llvm::DWARFYAML::Data& data,
@@ -813,12 +1199,58 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
     // Parse the original opcodes and emit new ones.
     LineState state(table, sequenceId);
     // All the addresses we need to write out.
-    std::vector<LineState> newRows;
+    struct Row {
+      LineState state;
+      // Where the instructions the row is placed for end. Zero if unknown.
+      BinaryLocation end;
+    };
+    std::vector<Row> newRows;
     std::unordered_map<uint64_t, size_t> rowIndices;
     // If the address was zeroed out, we must omit the entire range (we could
     // also leave it unchanged, so that the debugger ignores it based on the
     // initial zero; but it's easier and better to just not emit it at all).
     bool omittingRange = false;
+    auto addRow = [&](const LineState& row, BinaryLocations::Span now) {
+      // The end of a sequence bounds the row before it whatever its own line.
+      if (now.start && (row.needToEmit() || row.endSequence)) {
+        // Deduplicate within a sequence, not across an adjacent end/start.
+        uint64_t key = (uint64_t(row.sequenceId) << 32) | now.start;
+        auto [entry, inserted] = rowIndices.emplace(key, newRows.size());
+        if (inserted) {
+          newRows.push_back({row, now.end});
+        } else if (now.end || !newRows[entry->second].end) {
+          newRows[entry->second] = {row, now.end};
+        } else {
+          // The row there was placed on its instructions. One that only has
+          // a boundary there describes none of them.
+          return;
+        }
+        newRows[entry->second].state.addr = now.start;
+      }
+    };
+    // A row describes the instructions up to the next row of its sequence, so
+    // it cannot be placed until that row is read.
+    struct PendingRow {
+      LineState state;
+      BinaryLocation oldAddr;
+    };
+    std::optional<PendingRow> pending;
+    auto placePending = [&](BinaryLocation nextOldAddr) {
+      // A row that the next one replaces at its own address describes
+      // nothing. Placed by its boundary, it could land among the instructions
+      // of the row that replaced it.
+      if (pending && pending->oldAddr != nextOldAddr) {
+        for (auto now :
+             locationUpdater.getNewLineSpans(pending->oldAddr, nextOldAddr)) {
+          addRow(pending->state, now);
+          // These mark one position, not every place the line ended up.
+          pending->state.basicBlock = false;
+          pending->state.prologueEnd = false;
+          pending->state.epilogueBegin = false;
+        }
+      }
+      pending.reset();
+    };
     auto visit = [&](auto& opcode) {
       // Update the state, and check if we have a new row to emit.
       if (state.startsNewRange(opcode)) {
@@ -829,43 +1261,18 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
           omittingRange = true;
         }
         if (omittingRange) {
+          placePending(0);
           if (state.endSequence)
             sequenceId++;
           state = LineState(table, sequenceId);
           return;
         }
-        // An expression may not exist for this line table item, if we optimized
-        // it away.
         BinaryLocation oldAddr = locationUpdater.normalizeAddress(state.addr);
-        BinaryLocation newAddr = 0;
-        if (locationUpdater.hasOldExprStart(oldAddr)) {
-          newAddr = locationUpdater.getNewExprStart(oldAddr);
-        }
-        // Test for a function's end address first, as LLVM output appears to
-        // use 1-past-the-end-of-the-function as a location in that function,
-        // and not the next (but the first byte of the next function, which is
-        // ambiguously identical to that value, is used at least in low_pc).
-        else if (locationUpdater.hasOldFuncEnd(oldAddr)) {
-          newAddr = locationUpdater.getNewFuncEnd(oldAddr);
-        } else if (locationUpdater.hasOldFuncStart(oldAddr)) {
-          newAddr = locationUpdater.getNewFuncStart(oldAddr);
-        } else if (locationUpdater.hasOldDelimiter(oldAddr)) {
-          newAddr = locationUpdater.getNewDelimiter(oldAddr);
-        } else if (locationUpdater.hasOldExprEnd(oldAddr)) {
-          newAddr = locationUpdater.getNewExprEnd(oldAddr);
+        placePending(oldAddr);
+        if (state.endSequence) {
+          addRow(state, {locationUpdater.getNewLineBoundary(oldAddr), 0});
         } else {
-          newAddr = locationUpdater.getNewStart(oldAddr);
-        }
-        if (newAddr && state.needToEmit()) {
-          // Deduplicate within a sequence, not across an adjacent end/start.
-          uint64_t key = (uint64_t(state.sequenceId) << 32) | newAddr;
-          auto [entry, inserted] = rowIndices.emplace(key, newRows.size());
-          if (inserted) {
-            newRows.push_back(state);
-          } else {
-            newRows[entry->second] = state;
-          }
-          newRows[entry->second].addr = newAddr;
+          pending = PendingRow{state, oldAddr};
         }
         state.resetAfterLine();
         if (opcode.Opcode == 0 &&
@@ -883,41 +1290,88 @@ static void updateDebugLines(llvm::DWARFYAML::Data& data,
       // have released the pool locks.
       return;
     }
+    placePending(0);
     // Sort the new addresses (which may be substantially different from the
     // original layout after optimization).
-    auto byAddress = [](const LineState& left, const LineState& right) {
-      if (left.addr != right.addr)
-        return left.addr < right.addr;
-      if (left.endSequence != right.endSequence)
-        return left.endSequence;
-      return left.sequenceId < right.sequenceId;
+    std::ranges::sort(newRows, [](const Row& left, const Row& right) {
+      if (left.state.addr != right.state.addr)
+        return left.state.addr < right.state.addr;
+      if (left.state.endSequence != right.state.endSequence)
+        return left.state.endSequence;
+      return left.state.sequenceId < right.state.sequenceId;
+    });
+    // Sequences cannot overlap, so the rows of one that end up among those of
+    // another are emitted as sequences of their own. Each must still end, or
+    // its last row describes nothing.
+    std::vector<LineState> emitted;
+    emitted.reserve(newRows.size());
+    BinaryLocation openEnd = 0;
+    auto isOpen = [&] {
+      return !emitted.empty() && !emitted.back().endSequence;
     };
-    std::sort(newRows.begin(), newRows.end(), byAddress);
-    // Emit a new line table.
-    {
-      for (size_t i = 0; i < newRows.size(); i++) {
-        LineState state = newRows[i];
-        assert(state.needToEmit());
-        LineState lastState(table, -1);
-        if (i != 0) {
-          lastState = newRows[i - 1];
-          // If the last line is in another sequence, clear the old state, as
-          // there is nothing to diff to.
-          if (lastState.sequenceId != state.sequenceId ||
-              lastState.endSequence) {
-            lastState = LineState(table, -1);
-          }
-        }
-        lastState.resetAfterLine();
-        // This line ends a sequence if there is no next line after it, or if
-        // the next line is in a different sequence.
-        bool endSequence = state.endSequence || i + 1 == newRows.size() ||
-                           newRows[i + 1].sequenceId != state.sequenceId;
-        state.emitDiff(lastState,
-                       table.Opcodes,
-                       data.CompileUnits.front().AddrSize,
-                       endSequence);
+    auto endAt = [&](LineState state, BinaryLocation addr) {
+      state.addr = addr;
+      state.endSequence = true;
+      state.resetAfterLine();
+      emitted.push_back(state);
+    };
+    // Ends rows that their own sequence's end no longer follows.
+    auto close = [&](std::optional<BinaryLocation> nextAddr) {
+      auto& last = emitted.back();
+      auto end = nextAddr ? std::min(openEnd, *nextAddr) : openEnd;
+      if (end > last.addr) {
+        endAt(last, end);
+      } else if (emitted.size() > 1 &&
+                 !emitted[emitted.size() - 2].endSequence) {
+        // Where the row describes is unknown, or nothing. It can still end
+        // the rows before it.
+        last.endSequence = true;
+      } else {
+        emitted.pop_back();
       }
+    };
+    for (auto& [row, end] : newRows) {
+      assert(row.endSequence || row.needToEmit());
+      bool continues = isOpen() && emitted.back().sequenceId == row.sequenceId;
+      if (row.endSequence) {
+        if (!continues) {
+          // None of the rows this end bounded precede it. Among the rows of
+          // another sequence it would only cut that one short.
+          if (!isOpen() && row.needToEmit()) {
+            emitted.push_back(row);
+          }
+          continue;
+        }
+        if (row.needToEmit()) {
+          emitted.push_back(row);
+        } else {
+          // Only the address of an end is used. Repeat the previous row
+          // rather than encoding a change to line 0.
+          endAt(emitted.back(), row.addr);
+        }
+        continue;
+      }
+      if (isOpen() && !continues) {
+        close(row.addr);
+      }
+      emitted.push_back(row);
+      openEnd = end;
+    }
+    if (isOpen()) {
+      close({});
+    }
+    // Emit a new line table.
+    for (size_t i = 0; i < emitted.size(); i++) {
+      auto& state = emitted[i];
+      // If the last line ended a sequence there is nothing to diff to.
+      LineState lastState = i == 0 || emitted[i - 1].endSequence
+                              ? LineState(table, -1)
+                              : emitted[i - 1];
+      lastState.resetAfterLine();
+      state.emitDiff(lastState,
+                     table.Opcodes,
+                     data.CompileUnits.front().AddrSize,
+                     state.endSequence);
     }
     table.Encoded = llvm::DWARFYAML::EncodeLineTable(table, data);
     std::vector<llvm::DWARFYAML::LineTableOpcode>().swap(table.Opcodes);
@@ -950,22 +1404,362 @@ static void iterContextAndYAML(const T& contextList, U& yamlList, W func) {
   assert(yamlValue == yamlList.end());
 }
 
-struct UnitLocations {
+// A dead range that is neither the end of its list nor relative to a base.
+static const BinaryLocation RangeTombstone = -2;
+
+static const size_t RangeEntrySize = 2 * AddressSize;
+
+// What updating a unit's DIEs leaves for later passes, and the scopes that
+// enclose the DIE being updated.
+struct UnitUpdate {
   LocationUpdater::OldToNew bases{};
+  // References to .debug_loc.
   std::vector<BinaryLocation> offsets;
+
+  struct Range {
+    uint32_t index;
+    BinaryLocation start, end;
+
+    bool operator==(const Range& other) const = default;
+  };
+  // New contents for entries of .debug_ranges, list by list.
+  std::vector<Range> ranges;
+
+  // A contiguous part of a scope or function, and where that part is now.
+  struct Piece {
+    BinaryLocation start, end;
+    BinaryLocations::Span now;
+
+    bool operator==(const Piece& other) const {
+      return start == other.start && end == other.end &&
+             now.start == other.now.start && now.end == other.now.end;
+    }
+  };
+  using Pieces = std::vector<Piece>;
+
+  // A range list as the DIEs that refer to it need it to be.
+  struct RangeList {
+    SmallVector<llvm::DWARFYAML::FormValue*, 1> references;
+    // Its entries in ranges, in order.
+    size_t first, count;
+  };
+  std::vector<RangeList> lists;
+
+  // What a list is to one kind of DIE inside one scope. Any other such DIE
+  // gets the same without working it out again.
+  struct Known {
+    size_t list;
+    std::shared_ptr<const Pieces> pieces;
+    // Identifies the pieces as what bounds the scopes inside. Zero if they
+    // bound nothing.
+    uint32_t id;
+  };
+  using Context = std::tuple<uint64_t, llvm::dwarf::Tag, uint32_t>;
+  std::map<Context, Known> known;
+
+  struct Scope {
+    uint32_t depth;
+    // Zero for a DIE that does not bound what is inside it. Scopes with the
+    // same parts have the same one.
+    uint32_t id;
+    // What a DIE with a low and a high PC covers.
+    std::optional<Piece> piece;
+    // What one with a range list covers, sorted.
+    std::shared_ptr<const Pieces> pieces;
+  };
+  std::vector<Scope> open;
+  uint32_t scopes = 0;
+
+  uint32_t getEnclosingId() const { return open.empty() ? 0 : open.back().id; }
+
+  // The parts of the enclosing scope that held some of [start, end). None if
+  // only the function bounds it.
+  SmallVector<const Piece*, 1> getEnclosing(BinaryLocation start,
+                                            BinaryLocation end) const {
+    SmallVector<const Piece*, 1> parts;
+    if (open.empty() || !open.back().id) {
+      return parts;
+    }
+    auto& scope = open.back();
+    if (scope.piece) {
+      if (scope.piece->start < end && start < scope.piece->end) {
+        parts.push_back(&*scope.piece);
+      }
+    } else if (scope.pieces) {
+      // The parts of a valid list do not overlap, so those that reach into
+      // the range are together, before the first one that starts after it.
+      auto& pieces = *scope.pieces;
+      auto last = std::ranges::lower_bound(pieces, end, {}, &Piece::start);
+      auto first = last;
+      while (first != pieces.begin() && std::prev(first)->end > start) {
+        --first;
+      }
+      for (; first != last; ++first) {
+        parts.push_back(&*first);
+      }
+    }
+    return parts;
+  }
 };
 
-// Update a YAML entry and collect references to .debug_loc in this unit.
+static bool isScope(llvm::dwarf::Tag tag) {
+  return tag == llvm::dwarf::DW_TAG_inlined_subroutine ||
+         tag == llvm::dwarf::DW_TAG_lexical_block;
+}
+
+// Whether a DIE's ranges bound the scopes inside it.
+static bool isEnclosing(llvm::dwarf::Tag tag) {
+  return isScope(tag) || tag == llvm::dwarf::DW_TAG_subprogram;
+}
+
+// Where [oldStart, oldEnd) of a DIE is now. A scope follows its surviving
+// instructions inside its parent. A unit or function covers whole functions,
+// which its boundaries still delimit.
+static BinaryLocations::Span
+getNewDIERange(llvm::dwarf::Tag tag,
+               BinaryLocation oldStart,
+               BinaryLocation oldEnd,
+               const LocationUpdater& locationUpdater,
+               const UnitUpdate& unit) {
+  if (!isScope(tag)) {
+    return {locationUpdater.hasOldFuncEndOpcode(oldStart)
+              ? locationUpdater.getNewFuncEnd(oldStart)
+              : locationUpdater.getNewStart(oldStart),
+            locationUpdater.getNewEnd(oldEnd)};
+  }
+  auto valid = [](BinaryLocations::Span now) {
+    if (!now.start) {
+      return BinaryLocations::Span{};
+    }
+    // Its end is gone or precedes it. It is empty where it starts.
+    now.end = std::max(now.start, now.end);
+    return now;
+  };
+  auto start = locationUpdater.normalizeAddress(oldStart);
+  auto end = locationUpdater.normalizeAddress(oldEnd);
+  auto parts = unit.getEnclosing(start, end);
+  if (parts.empty()) {
+    return valid(locationUpdater.getNewScope(oldStart, oldEnd, nullptr));
+  }
+  // Parts of the parent that are still next to each other bound the scope as
+  // one. It can also cross parts that are no longer together, and then keeps
+  // the most that is left of it in one of them.
+  SmallVector<UnitUpdate::Piece, 1> together;
+  for (auto* part : parts) {
+    if (!together.empty() && together.back().end == part->start &&
+        together.back().now.start &&
+        together.back().now.end == part->now.start) {
+      together.back().end = part->end;
+      together.back().now.end = part->now.end;
+    } else {
+      together.push_back(*part);
+    }
+  }
+  BinaryLocations::Span best{};
+  size_t bestHeld = 0;
+  for (auto& part : together) {
+    size_t held;
+    auto now = valid(locationUpdater.getNewScope(
+      std::max(start, part.start), std::min(end, part.end), &part.now, &held));
+    if (!best.start ||
+        (now.start && std::pair(held, now.end - now.start) >
+                        std::pair(bestHeld, best.end - best.start))) {
+      best = now;
+      bestHeld = held;
+    }
+  }
+  return best;
+}
+
+// A new part for the scopes inside a DIE, if its range bounds them.
+static std::optional<UnitUpdate::Piece>
+makePiece(llvm::dwarf::Tag tag,
+          BinaryLocation oldStart,
+          BinaryLocation oldEnd,
+          BinaryLocations::Span now,
+          const LocationUpdater& locationUpdater) {
+  if (isScope(tag)) {
+    return UnitUpdate::Piece{locationUpdater.normalizeAddress(oldStart),
+                             locationUpdater.normalizeAddress(oldEnd),
+                             now};
+  }
+  // A function whose range could not be followed bounds nothing: its scopes
+  // still have the function's instructions to follow.
+  if (tag == llvm::dwarf::DW_TAG_subprogram && now.start &&
+      now.end >= now.start) {
+    return UnitUpdate::Piece{locationUpdater.normalizeAddress(oldStart),
+                             locationUpdater.normalizeAddress(oldEnd),
+                             now};
+  }
+  return {};
+}
+
+// Update the range list a DIE refers to. Entries are relative to the unit's
+// base until a base selection entry replaces it. Returns what the list covers
+// and bounds, if the offset is of a list.
+static const UnitUpdate::Known*
+updateRangeList(llvm::dwarf::Tag tag,
+                const std::vector<llvm::DWARFYAML::Range>& ranges,
+                llvm::DWARFYAML::FormValue& reference,
+                const LocationUpdater& locationUpdater,
+                UnitUpdate& unit) {
+  uint64_t offset = reference.Value;
+  if (offset % RangeEntrySize || offset / RangeEntrySize >= ranges.size()) {
+    return nullptr;
+  }
+  UnitUpdate::Context context{offset, tag, unit.getEnclosingId()};
+  if (auto known = unit.known.find(context); known != unit.known.end()) {
+    unit.lists[known->second.list].references.push_back(&reference);
+    return &known->second;
+  }
+  auto pieces = std::make_shared<UnitUpdate::Pieces>();
+  auto [oldBase, newBase] = unit.bases;
+  // Whether entries are offsets from a base, in the input or in the output.
+  bool isRelative = oldBase || newBase;
+  // The entries since the last base, as absolute addresses. A selected base
+  // is chosen once they are known: it must not follow any of them.
+  size_t selection = -1;
+  size_t listStart = unit.ranges.size();
+  size_t first = listStart;
+  std::vector<UnitUpdate::Range> verbatim;
+  auto encode = [&] {
+    if (selection != size_t(-1)) {
+      newBase = -1;
+      for (size_t i = first; i < unit.ranges.size(); i++) {
+        if (unit.ranges[i].start) {
+          newBase = std::min(newBase, unit.ranges[i].start);
+        }
+      }
+      // The base precedes every range. One that started at it could be
+      // written as (0, 0), the end of the list, or as (0, 1), which this code
+      // used to write for a dead range.
+      newBase = newBase == BinaryLocation(-1) ? 0 : newBase - 1;
+      unit.ranges[selection].end = newBase;
+    }
+    for (size_t i = first; i < unit.ranges.size(); i++) {
+      auto& range = unit.ranges[i];
+      if (range.start >= newBase && range.end >= newBase &&
+          (range.start != newBase || range.end != newBase) && range.start) {
+        range.start -= newBase;
+        range.end -= newBase;
+      } else if (isScope(tag) || isRelative) {
+        range.start = range.end = RangeTombstone;
+      } else {
+        // Don't use (0, 0) as that would be an end marker; emit something
+        // invalid for the debugger to ignore. With a base it would be valid.
+        range.start = 0;
+        range.end = 1;
+      }
+    }
+    first = unit.ranges.size();
+  };
+  for (uint32_t i = offset / RangeEntrySize; i < ranges.size(); i++) {
+    BinaryLocation start = ranges[i].Start, end = ranges[i].End;
+    if (start == 0 && end == 0) {
+      break;
+    }
+    if (start == BinaryLocation(-1)) {
+      encode();
+      oldBase = end;
+      isRelative = true;
+      selection = unit.ranges.size();
+      unit.ranges.push_back({i, start, 0});
+      first = unit.ranges.size();
+    } else if (start == RangeTombstone ||
+               (!oldBase && (isTombstone(start) || isTombstone(end))) ||
+               (start == 0 && end == 1 &&
+                !locationUpdater.hasOldCodeAt(oldBase))) {
+      // An invalid entry stays as it is. A zero is an offset when there is a
+      // base for it, but (0, 1) is also what this code used to emit for a
+      // dead range. That is what it is where there is no code for it to hold.
+      verbatim.push_back({i, start, end});
+    } else {
+      auto now = getNewDIERange(
+        tag, start + oldBase, end + oldBase, locationUpdater, unit);
+      if (auto piece = makePiece(
+            tag, start + oldBase, end + oldBase, now, locationUpdater)) {
+        pieces->push_back(*piece);
+      }
+      if (isTombstone(now.start) || isTombstone(now.end)) {
+        now = {};
+      }
+      unit.ranges.push_back({i, now.start, now.end});
+    }
+  }
+  encode();
+  unit.ranges.insert(unit.ranges.end(), verbatim.begin(), verbatim.end());
+  auto begin = unit.ranges.begin() + listStart;
+  std::ranges::sort(begin, unit.ranges.end(), {}, &UnitUpdate::Range::index);
+  std::ranges::sort(*pieces, {}, &UnitUpdate::Piece::start);
+  size_t count = unit.ranges.size() - listStart;
+  // The same DIE in another scope often needs the same. Keep one copy of
+  // what they agree on, so that a list many refer to is not repeated.
+  auto same = unit.known.lower_bound({offset, tag, 0});
+  if (same != unit.known.end() && std::get<0>(same->first) == offset &&
+      std::get<1>(same->first) == tag) {
+    auto& list = unit.lists[same->second.list];
+    if (list.count == count &&
+        std::equal(
+          begin, unit.ranges.end(), unit.ranges.begin() + list.first) &&
+        *same->second.pieces == *pieces) {
+      unit.ranges.resize(listStart);
+      list.references.push_back(&reference);
+      return &unit.known.emplace(context, same->second).first->second;
+    }
+  }
+  unit.lists.push_back({{&reference}, listStart, count});
+  uint32_t id = isEnclosing(tag) && !pieces->empty() ? ++unit.scopes : 0;
+  return &unit.known
+            .emplace(context,
+                     UnitUpdate::Known{unit.lists.size() - 1, pieces, id})
+            .first->second;
+}
+
+// Update a YAML entry and collect what later passes need from this unit.
 static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
                       llvm::DWARFYAML::Entry& yamlEntry,
                       const llvm::DWARFAbbreviationDeclaration* abbrevDecl,
+                      const llvm::DWARFYAML::Data& yaml,
+                      bool hasRangeLists,
                       const LocationUpdater& locationUpdater,
-                      UnitLocations& locations) {
+                      UnitUpdate& unit) {
   auto tag = DIE.getTag();
+  while (!unit.open.empty() && unit.open.back().depth >= DIE.getDepth()) {
+    unit.open.pop_back();
+  }
   // Pairs of low/high_pc require some special handling, as the high
   // may be an offset relative to the low. First, process everything but
   // the high pcs, so we see the low pcs first.
   BinaryLocation oldLowPC = 0, newLowPC = 0;
+  // An inlined call or lexical block follows the instructions that survive
+  // from it, so both of its bounds are needed before either is updated.
+  std::optional<BinaryLocations::Span> scope;
+  std::optional<UnitUpdate::Piece> piece;
+  if (isScope(tag)) {
+    std::optional<BinaryLocation> low, high;
+    bool isRelative = false;
+    iterContextAndYAML(
+      abbrevDecl->attributes(),
+      yamlEntry.Values,
+      [&](const llvm::DWARFAbbreviationDeclaration::AttributeSpec& attrSpec,
+          llvm::DWARFYAML::FormValue& yamlValue) {
+        if (attrSpec.Attr == llvm::dwarf::DW_AT_low_pc) {
+          low = yamlValue.Value;
+        } else if (attrSpec.Attr == llvm::dwarf::DW_AT_high_pc) {
+          high = yamlValue.Value;
+          isRelative = llvm::DWARFFormValue(attrSpec.Form)
+                         .isFormClass(llvm::DWARFFormValue::FC_Constant);
+        }
+      });
+    if (low && high && !isTombstone(*low)) {
+      BinaryLocation end = isRelative ? *low + *high : *high;
+      scope = getNewDIERange(tag, *low, end, locationUpdater, unit);
+      piece = makePiece(tag, *low, end, *scope, locationUpdater);
+    }
+  }
+  llvm::DWARFYAML::FormValue* rangeList = nullptr;
+  llvm::DWARFYAML::FormValue* entryPC = nullptr;
+  bool hasLowPC = false;
   iterContextAndYAML(
     abbrevDecl->attributes(),
     yamlEntry.Values,
@@ -979,12 +1773,13 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
             tag == llvm::dwarf::DW_TAG_inlined_subroutine ||
             tag == llvm::dwarf::DW_TAG_lexical_block ||
             tag == llvm::dwarf::DW_TAG_label) {
-          newValue = locationUpdater.getNewStart(oldValue);
+          newValue =
+            scope ? scope->start : locationUpdater.getNewStart(oldValue);
         } else if (tag == llvm::dwarf::DW_TAG_compile_unit) {
           newValue = locationUpdater.getNewFuncStart(oldValue);
           // Per the DWARF spec, "The base address of a compile unit is
           // defined as the value of the DW_AT_low_pc attribute, if present."
-          locations.bases = {oldValue, newValue};
+          unit.bases = {oldValue, newValue};
         } else if (tag == llvm::dwarf::DW_TAG_subprogram) {
           newValue = locationUpdater.getNewFuncStart(oldValue);
         } else {
@@ -993,6 +1788,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         }
         oldLowPC = oldValue;
         newLowPC = newValue;
+        hasLowPC = true;
         yamlValue.Value = newValue;
       } else if (attr == llvm::dwarf::DW_AT_stmt_list) {
         // This is an offset into the debug line section.
@@ -1000,9 +1796,24 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           locationUpdater.getNewDebugLineLocation(yamlValue.Value);
       } else if (attr == llvm::dwarf::DW_AT_location &&
                  attrSpec.Form == llvm::dwarf::DW_FORM_sec_offset) {
-        locations.offsets.push_back(yamlValue.Value);
+        unit.offsets.push_back(yamlValue.Value);
+      } else if (attr == llvm::dwarf::DW_AT_ranges && hasRangeLists) {
+        rangeList = &yamlValue;
+      } else if (attr == llvm::dwarf::DW_AT_entry_pc &&
+                 tag == llvm::dwarf::DW_TAG_compile_unit &&
+                 attrSpec.Form == llvm::dwarf::DW_FORM_addr) {
+        entryPC = &yamlValue;
       }
     });
+  if (entryPC && !hasLowPC) {
+    // LLVM takes this as the unit's base when there is no low_pc.
+    BinaryLocation oldValue = entryPC->Value;
+    BinaryLocation newValue = locationUpdater.hasOldFuncStart(oldValue)
+                                ? locationUpdater.getNewFuncStart(oldValue)
+                                : locationUpdater.getNewStart(oldValue);
+    unit.bases = {oldValue, newValue};
+    entryPC->Value = newValue;
+  }
   // Next, process the high_pcs.
   // TODO: do this more efficiently, without a second traversal (but that's a
   //       little tricky given the special double-traversal we have).
@@ -1029,10 +1840,12 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           tag == llvm::dwarf::DW_TAG_inlined_subroutine ||
           tag == llvm::dwarf::DW_TAG_lexical_block ||
           tag == llvm::dwarf::DW_TAG_label) {
-        newValue = locationUpdater.getNewEnd(oldValue);
+        newValue = scope ? scope->end : locationUpdater.getNewEnd(oldValue);
       } else if (tag == llvm::dwarf::DW_TAG_compile_unit ||
                  tag == llvm::dwarf::DW_TAG_subprogram) {
         newValue = locationUpdater.getNewEnd(oldValue);
+        piece = makePiece(
+          tag, oldLowPC, oldValue, {newLowPC, newValue}, locationUpdater);
       } else {
         Fatal() << "unknown tag with low_pc "
                 << llvm::dwarf::TagString(tag).str();
@@ -1043,6 +1856,21 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
       }
       yamlValue.Value = newValue;
     });
+  // The unit's base is its own low_pc, which is known by now.
+  const UnitUpdate::Known* list = nullptr;
+  if (rangeList) {
+    list = updateRangeList(tag, yaml.Ranges, *rangeList, locationUpdater, unit);
+  }
+  if (isEnclosing(tag)) {
+    // A function with no range of its own, or none that could be followed,
+    // still ends the scope around it.
+    if (list) {
+      unit.open.push_back({DIE.getDepth(), list->id, {}, list->pieces});
+    } else {
+      unit.open.push_back(
+        {DIE.getDepth(), piece ? ++unit.scopes : 0, piece, nullptr});
+    }
+  }
 }
 
 static void updateCompileUnits(const BinaryenDWARFInfo& info,
@@ -1055,20 +1883,68 @@ static void updateCompileUnits(const BinaryenDWARFInfo& info,
     dies.push_back(unit->dies());
   }
   assert(dies.size() == yaml.CompileUnits.size());
-  std::vector<UnitLocations> locations(dies.size());
+  std::vector<UnitUpdate> updates(dies.size());
   parallelFor(dies.size(), [&](size_t i) {
     auto& unit = yaml.CompileUnits[i];
+    // Later versions keep their range lists in .debug_rnglists.
+    bool hasRangeLists = unit.Version < 5;
     iterContextAndYAML(
       dies[i], unit.Entries, [&](const auto& die, auto& entry) {
         if (auto* abbrev = die.getAbbreviationDeclarationPtr()) {
-          updateDIE(die, entry, abbrev, locationUpdater, locations[i]);
+          updateDIE(die,
+                    entry,
+                    abbrev,
+                    yaml,
+                    hasRangeLists,
+                    locationUpdater,
+                    updates[i]);
         }
       });
+    updates[i].open.clear();
+    updates[i].known.clear();
   });
-  // Preserve the serial traversal's last-unit-wins rule for shared offsets.
-  for (auto& unit : locations) {
+  // Apply the units in order, so that the output does not depend on which
+  // finished first. For a shared location list the last unit's base wins, as
+  // it did in a serial traversal.
+  auto& updated = locationUpdater.updatedRanges;
+  updated.resize(yaml.Ranges.size());
+  for (auto& unit : updates) {
     for (auto offset : unit.offsets) {
       locationUpdater.locBases[offset] = unit.bases;
+    }
+    for (auto& list : unit.lists) {
+      auto entries = std::span(unit.ranges).subspan(list.first, list.count);
+      // DIEs with other bases or in other scopes can refer to the same
+      // entries and need other contents in them.
+      bool isTaken = std::ranges::any_of(entries, [&](auto& range) {
+        return updated[range.index] &&
+               (yaml.Ranges[range.index].Start != range.start ||
+                yaml.Ranges[range.index].End != range.end);
+      });
+      if (!isTaken) {
+        for (auto& range : entries) {
+          yaml.Ranges[range.index].Start = range.start;
+          yaml.Ranges[range.index].End = range.end;
+          updated[range.index] = true;
+        }
+        continue;
+      }
+      // Give these DIEs a list of their own.
+      uint64_t offset = yaml.Ranges.size() * RangeEntrySize;
+      if (offset > UINT32_MAX) {
+        Fatal() << "DWARF range list offset overflow";
+      }
+      for (auto* reference : list.references) {
+        reference->Value = offset;
+      }
+      for (auto& range : entries) {
+        auto copy = yaml.Ranges[range.index];
+        copy.Start = range.start;
+        copy.End = range.end;
+        yaml.Ranges.push_back(copy);
+      }
+      yaml.Ranges.push_back({0, 0, uint64_t(-1)});
+      updated.resize(yaml.Ranges.size(), true);
     }
   }
 }
@@ -1087,8 +1963,11 @@ static void updateRanges(llvm::DWARFYAML::Data& yaml,
       return false;
     });
   }
-  // Unlike location lists, each range can be rewritten independently.
+  // What is left belongs to no DIE, so it is taken as absolute addresses.
   auto updateRange = [&](size_t i) {
+    if (locationUpdater.updatedRanges[i]) {
+      return;
+    }
     auto& range = yaml.Ranges[i];
     BinaryLocation oldStart = range.Start, oldEnd = range.End, newStart = 0,
                    newEnd = 0;
@@ -1111,10 +1990,6 @@ static void updateRanges(llvm::DWARFYAML::Data& yaml,
         newStart = 0;
         newEnd = 1;
       }
-      // TODO even if range start and end markers have been preserved,
-      // instructions in the middle may have moved around, making the range no
-      // longer contiguous. We should check that, and possibly split/merge
-      // the range. Or, we may need to have tracking in the IR for this.
     }
     range.Start = newStart;
     range.End = newEnd;

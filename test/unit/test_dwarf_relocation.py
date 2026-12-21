@@ -1,3 +1,4 @@
+import re
 import struct
 
 from scripts.test import shared
@@ -95,6 +96,324 @@ class DWARFRelocationTest(utils.BinaryenTestCase):
                 self.assertEqual(result.stderr, '')
                 with open('relocated-again.wasm', 'rb') as stream:
                     self.check_references(stream.read(), public_section)
+
+    def test_line_rows_follow_surviving_instructions(self):
+        # Vacuum removes the nop that each row started at. The calls that the
+        # rows also described keep their lines.
+        output = self.relocate(scoped_module(), ['--vacuum'])
+        self.assertEqual(output.rows, [(3, 10), (7, 20), (10, 20, 'end_sequence')])
+
+    def test_sequence_end_at_line_zero_bounds_the_last_row(self):
+        # The end of the sequence follows a row for line 0, which is omitted.
+        # The row before it must still extend to the end of the function.
+        output = self.relocate(scoped_module(), ['--roundtrip'])
+        self.assertEqual(output.rows, [(3, 10), (8, 20), (12, 20, 'end_sequence')])
+
+    def test_scope_follows_surviving_instructions(self):
+        # The inlined call held the second nop, removed, and the last call.
+        output = self.relocate(scoped_module(), ['--vacuum'])
+        self.assertEqual(output.dies[1], (7, 2))
+
+    def test_line_row_keeps_its_line_where_its_instructions_moved(self):
+        # local.get 3, i32.const 5, local.get 7, i32.add 9, i32.xor 10. The
+        # optimizer exchanges the constant and the second local.get.
+        module = Module([(UNARY, b'\x20\0\x41\x02\x20\0\x6a\x73')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10, PROLOGUE_END), (7, 20), (11, 20)]])
+        output = self.relocate(module, ['-Os'])
+        # The mark for one position is not repeated where the line resumes.
+        self.assertEqual(output.rows, [
+            (3, 10, 'prologue_end'), (5, 20), (7, 10), (9, 20),
+            (11, 20, 'end_sequence')])
+
+    def test_interleaved_sequences_keep_their_rows(self):
+        # As above, but each line is a sequence of its own. Sequences cannot
+        # overlap, so each part that ends up among the other's is ended.
+        module = Module([(UNARY, b'\x20\0\x41\x02\x20\0\x6a\x73')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10), (7, 10)], [(7, 20), (11, 20)]])
+        output = self.relocate(module, ['-Os'])
+        self.assertEqual(output.rows, [
+            (3, 10), (5, 10, 'end_sequence'),
+            (5, 20), (7, 20, 'end_sequence'),
+            (7, 10), (9, 10, 'end_sequence'),
+            (9, 20), (11, 20, 'end_sequence')])
+
+    def test_end_of_omitted_sequence_leaves_other_rows(self):
+        # The second sequence is all line 0, so none of it is emitted. Its end
+        # moves to 5, between the first sequence's row and end.
+        module = Module([(UNARY, b'\x20\0\x41\x02\x20\0\x6a\x73')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10), (5, 10)], [(5, 0), (7, 0)]])
+        output = self.relocate(module, ['-Os'])
+        self.assertEqual(output.rows, [(3, 10), (7, 10, 'end_sequence')])
+
+    def test_prologue_row_follows_its_instructions(self):
+        # i32.const 3, nop 5, local.get 6, i32.add 8. The first row starts at
+        # the locals, 2. The optimizer moves its constant after the local.get.
+        module = Module([(UNARY, b'\x41\x02\x01\x20\0\x6a')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(2, 10), (5, 20), (10, 20)]])
+        output = self.relocate(module, ['--optimize-instructions', '--vacuum'])
+        self.assertEqual(output.rows, [
+            (2, 10), (3, 20), (5, 10), (7, 20), (9, 20, 'end_sequence')])
+
+    def test_unit_range_over_functions_keeps_them(self):
+        # Two functions of one call each, at [3, 5) and [8, 10). The unit's
+        # range starts at the first instruction and spans both.
+        module = Module([(NULLARY, b'\x10\0'), (NULLARY, b'\x10\0')],
+                        die(UNIT, [(LOW_PC, ADDR, 0), (RANGES, SEC_OFFSET, 0)], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 3), (HIGH_PC, DATA4, 3)]),
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 8), (HIGH_PC, DATA4, 3)])]),
+                        ranges=[(3, 11), (0, 0)])
+        output = self.relocate(module, ['--roundtrip'])
+        self.assertEqual(output.ranges, [(3, 11), (0, 0)])
+
+    def test_child_scope_stays_inside_its_parent(self):
+        # i32.const 3, local.get 5, i32.add 7, i32.clz 8. The optimizer moves
+        # the local.get, the child's only instruction, to 3. The parent keeps
+        # the two instructions that stayed together.
+        module = Module([(UNARY, b'\x41\x02\x20\0\x6a\x67')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 8)], [
+                                die(INLINED, [(LOW_PC, ADDR, 5), (HIGH_PC, DATA4, 4)], [
+                                    die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 5), (HIGH_PC, DATA4, 2)])])])]))
+        output = self.relocate(module, ['--optimize-instructions'])
+        self.assertEqual(output.dies[2:], [(7, 2), (0, 0)])
+
+    def test_ranges_are_relative_to_their_unit(self):
+        # The first function, from 2, has three nops and a call. The second
+        # has a nop at 11 and calls at 12 and 14. The block's range holds the
+        # calls, as offsets from the unit's base.
+        module = Module([(NULLARY, b'\x01\x01\x01\x10\0'), (NULLARY, b'\x01\x10\0\x10\0')],
+                        die(UNIT, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 15)], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 10), (HIGH_PC, DATA4, 7)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])]),
+                        ranges=[(10, 14), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        # The calls are now at 8 and 10.
+        self.assertEqual(output.ranges, [(6, 10), (0, 0)])
+        # A selected base is relocated with the entries that use it.
+        module.ranges = [(0xffffffff, 12), (0, 4), (0, 0)]
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.ranges, [(0xffffffff, 7), (1, 5), (0, 0)])
+
+    def test_emptied_range_is_not_a_range(self):
+        # The block's range holds only the nop, which vacuum removes.
+        module = Module([(NULLARY, b'\x01\x10\0')],
+                        die(UNIT, [(LOW_PC, ADDR, 0)], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 5)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])]),
+                        ranges=[(3, 4), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.ranges, [(0xfffffffe, 0xfffffffe), (0, 0)])
+
+    def test_scope_over_block_header_is_stable(self):
+        # block 3, its type 4, nop 5, call 6, br 8. The scope holds the block's
+        # header. It ends where the block's first instruction starts, and
+        # relocating it again leaves it there.
+        module = Module([(NULLARY, b'\x02\x40\x01\x10\0\x0c\0\x0b')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 10)], [
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 3), (HIGH_PC, DATA4, 2)])])]))
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.dies[2], (3, 2))
+        output = self.relocate(module, ['--vacuum', '--roundtrip'])
+        self.assertEqual(output.dies[2], (3, 2))
+
+    def test_instructions_sharing_a_position_have_an_order(self):
+        # A string slice's two local.get operands are written as part of it,
+        # so all three start at 5. The block holds the slice, [12, 15).
+        module = Module([(b'\x60\x03\x67\x7f\x7f\x01\x67',
+                          b'\x20\0\xfb\x98\x01\x20\x01\x20\x02\xfb\x9c\x01')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 14)], [
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 12), (HIGH_PC, DATA4, 3)])])]))
+        for _ in range(8):
+            output = self.relocate(module, ['-all', '--roundtrip'])
+            self.assertEqual(output.dies[2], (5, 10))
+
+    def test_superseded_row_gives_way_at_its_address(self):
+        # i32.const 3, local.get 5, i32.add 7. Two rows start at 3, so the
+        # first describes nothing. The optimizer exchanges the operands, and
+        # the first row must not take the one that is now second.
+        module = Module([(UNARY, b'\x41\x02\x20\0\x6a')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10), (3, 20), (7, 30), (9, 30)]])
+        output = self.relocate(module, ['-Os'])
+        self.assertEqual(output.rows, [(3, 20), (7, 30), (9, 30, 'end_sequence')])
+
+    def test_prologue_row_of_a_later_function_follows_its_instructions(self):
+        # The second function is the one above, from 6, where the first ends.
+        module = Module([(NULLARY, b'\x10\0'), (UNARY, b'\x41\x02\x01\x20\0\x6a')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10), (6, 10)], [(6, 20), (10, 30), (15, 30)]])
+        output = self.relocate(module, ['--optimize-instructions', '--vacuum'])
+        self.assertEqual(output.rows, [
+            (3, 10), (6, 10, 'end_sequence'),
+            (6, 20), (8, 30), (10, 20), (12, 30), (14, 30, 'end_sequence')])
+
+    def test_one_byte_range_at_its_base_is_a_range(self):
+        # (0, 1) is what a dead range used to be written as, but under a
+        # selected base it is also the i32.add at 7. It is written after a
+        # base that does not leave that in doubt.
+        module = Module([(UNARY, b'\x41\x02\x20\0\x6a')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 7)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])]),
+                        ranges=[(0xffffffff, 7), (0, 1), (0, 0)])
+        output = self.relocate(module, ['-Os'])
+        self.assertEqual(output.ranges, [(0xffffffff, 6), (1, 2), (0, 0)])
+        # local.get 3, if 5, nop 7, else 8, nop 9, end 10. The else is not an
+        # instruction, but a range can hold it.
+        module = Module([(UNARY, b'\x20\0\x04\x40\x01\x05\x01\x0b\x20\0')], module.root,
+                        ranges=[(0xffffffff, 8), (0, 1), (0, 0)])
+        for passes in (1, 2):
+            output = self.relocate(module, ['--roundtrip'], passes)
+            self.assertEqual(output.ranges, [(0xffffffff, 7), (1, 2), (0, 0)])
+        # nop 3, call 4, and the function's end at 6, which is at 5 without
+        # the nop.
+        module = Module([(NULLARY, b'\x01\x10\0')], module.root,
+                        ranges=[(0xffffffff, 6), (0, 1), (0, 0)])
+        for passes in (1, 2):
+            output = self.relocate(module, ['--vacuum'], passes)
+            self.assertEqual(output.ranges, [(0xffffffff, 4), (1, 2), (0, 0)])
+        # No range holds the first byte of a function, its size.
+        module.ranges = [(0xffffffff, 1), (0, 1), (0, 0)]
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.ranges, [(0xffffffff, 0), (0, 1), (0, 0)])
+
+    def test_dead_range_under_a_base_is_not_a_range(self):
+        # call 3, nop 5, call 6, and the function ends at 9. The unit's second
+        # range holds the nop, which vacuum removes. The base is selected, so
+        # (0, 1) would be the first byte of the first call.
+        module = Module([(NULLARY, b'\x10\0\x01\x10\0')],
+                        die(UNIT, [(RANGES, SEC_OFFSET, 0)]),
+                        ranges=[(0xffffffff, 0), (3, 5), (5, 6), (6, 9), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.ranges, [
+            (0xffffffff, 2), (1, 3), (0xfffffffe, 0xfffffffe), (3, 6), (0, 0)])
+
+    def test_range_over_the_end_of_a_function_stays_there(self):
+        # nop 3, call 4, and the function's end at 6.
+        module = Module([(NULLARY, b'\x01\x10\0')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 5)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])]),
+                        ranges=[(6, 7), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.ranges, [(5, 6), (0, 0)])
+
+    def test_unit_without_low_pc_has_its_entry_pc_as_base(self):
+        # As in test_ranges_are_relative_to_their_unit, but the base is the
+        # start of the second function.
+        module = Module([(NULLARY, b'\x01\x01\x01\x10\0'), (NULLARY, b'\x01\x10\0\x10\0')],
+                        die(UNIT, [(ENTRY_PC, ADDR, 10)], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 10), (HIGH_PC, DATA4, 7)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])]),
+                        ranges=[(2, 6), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.dies[0], (7,))
+        self.assertEqual(output.ranges, [(1, 5), (0, 0)])
+
+    def test_child_scope_over_two_parts_of_its_parent_stays_in_one(self):
+        # i32.const 3, local.get 5, i32.clz 7, i32.add 8, i32.popcnt 9. The
+        # optimizer moves the constant to 6, after the clz. The first part of
+        # the inlined call keeps the two instructions before it, so the add at
+        # 8 is no longer in the call, and the block cannot start there.
+        module = Module([(UNARY, MOVED_CONSTANT)],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 10)], [
+                                die(INLINED, [(RANGES, SEC_OFFSET, 0)], [
+                                    die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 8), (HIGH_PC, DATA4, 2)])])])]),
+                        ranges=[(5, 9), (9, 10), (0, 0)])
+        output = self.relocate(module, ['--optimize-instructions'])
+        self.assertEqual(output.ranges, [(3, 6), (9, 10), (0, 0)])
+        self.assertEqual(output.dies[3], (9, 1))
+        # Parts that are still together bound it as one.
+        output = self.relocate(module, ['--roundtrip'])
+        self.assertEqual(output.dies[3], (8, 2))
+
+    def test_scopes_sharing_range_list_entries_keep_their_own(self):
+        # The same function. The second block's list is the end of the first's,
+        # the add at 8. It is inside an inlined call that no longer holds the
+        # add, so it needs a list of its own to say that it is empty.
+        module = Module([(UNARY, MOVED_CONSTANT)],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 10)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)]),
+                                die(INLINED, [(LOW_PC, ADDR, 5), (HIGH_PC, DATA4, 4)], [
+                                    die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 8)])])])]),
+                        ranges=[(5, 7), (8, 9), (0, 0)])
+        output = self.relocate(module, ['--optimize-instructions'])
+        self.assertEqual(output.dies[2:], [(0,), (3, 3), (24,)])
+        self.assertEqual(output.ranges, [
+            (3, 5), (8, 9), (0, 0), (0xfffffffe, 0xfffffffe), (0, 0)])
+
+    def test_units_sharing_a_range_list_keep_their_own(self):
+        # nop 3, nop 4, call 5 in the first function, and call 10, call 12 in
+        # the second. Each has a unit with its start as base and a block over
+        # its last call, which is at (3, 5) from either base. Without the
+        # nops it no longer is in the first function.
+        def unit(base, size):
+            return die(UNIT, [(LOW_PC, ADDR, base)], [
+                die(SUBPROGRAM, [(LOW_PC, ADDR, base), (HIGH_PC, DATA4, size)], [
+                    die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])])])
+
+        module = Module([(NULLARY, b'\x01\x01\x10\0'), (NULLARY, b'\x10\0\x10\0')],
+                        [unit(2, 6), unit(9, 6)],
+                        ranges=[(3, 5), (0, 0)])
+        output = self.relocate(module, ['--vacuum'])
+        self.assertEqual(output.dies, [(2,), (2, 4), (0,), (7,), (7, 6), (16,)])
+        self.assertEqual(output.ranges, [(1, 3), (0, 0), (3, 5), (0, 0)])
+
+    def test_scope_without_instructions_does_not_take_any(self):
+        # loop 3, nop 5, the loop's end 6, i32.const 7, local.get 9, i32.add
+        # 11. The block holds the end. The optimizer exchanges the constant
+        # that followed it and the local.get, which the block must not reach.
+        module = Module([(UNARY, b'\x03\x40\x01\x0b\x41\x02\x20\0\x6a')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 11)], [
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 6), (HIGH_PC, DATA4, 1)])])]))
+        output = self.relocate(module, ['--optimize-instructions'])
+        self.assertEqual(output.dies[2], (6, 1))
+
+    def test_row_on_its_instructions_is_not_replaced_by_a_boundary(self):
+        # block 3, i32.const 5, local.set 7, i32.const 9, call 11, drop 13,
+        # the block's end 14, local.get 15. The first constant ends up at 9,
+        # in place of the local.get. That is also where the row for the end,
+        # which has no instruction, has its boundary.
+        module = Module([(UNARY, b'\x02\x40\x41\x05\x21\0\x41\x06\x10\0\x1a\x0b\x20\0')],
+                        die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)]),
+                        lines=[[(3, 10), (9, 20), (14, 30), (15, 40), (18, 40)]])
+        output = self.relocate(module, ['--simplify-locals'])
+        self.assertIn((9, 10), output.rows)
+
+    def test_scope_before_an_else_does_not_take_it(self):
+        # local.get 3, if 5, else 7, nop 8, end 9, local.get 10. Each of the
+        # if's parts has a block.
+        module = Module([(UNARY, b'\x20\0\x04\x40\x05\x01\x0b\x20\0')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 11)], [
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 5), (HIGH_PC, DATA4, 2)]),
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 7), (HIGH_PC, DATA4, 1)]),
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 8), (HIGH_PC, DATA4, 1)])])]))
+        output = self.relocate(module, ['--roundtrip'])
+        self.assertEqual(output.dies[2:], [(5, 2), (7, 1), (8, 1)])
+
+    def relocate(self, module, options, passes=1):
+        with open('output.wasm', 'wb') as stream:
+            stream.write(module.encode())
+        for _ in range(passes):
+            shared.run_process(shared.WASM_OPT + [
+                'output.wasm', '-g', *options, '-o', 'output.wasm'])
+        with open('output.wasm', 'rb') as stream:
+            data = sections(stream.read())
+        dump = shared.run_process(
+            shared.WASM_OPT + ['output.wasm', '--dwarfdump'] + [
+                option for option in options if option == '-all'],
+            capture_output=True).stdout
+        return Relocated(data, module, dump)
 
     def check_references(self, module, public_section):
         data = sections(module)
@@ -208,6 +527,149 @@ def sections(module):
         elif kind == 10:
             result['CODE'] = module[start:offset]
     return result
+
+
+UNIT, SUBPROGRAM, LEXICAL_BLOCK, INLINED = 0x11, 0x2e, 0x0b, 0x1d
+LOW_PC, HIGH_PC, RANGES, STMT_LIST, ENTRY_PC = 0x11, 0x12, 0x55, 0x10, 0x52
+ADDR, DATA4, SEC_OFFSET = 0x01, 0x06, 0x17
+PROLOGUE_END = 0x0a
+NULLARY = b'\x60\0\0'
+UNARY = b'\x60\x01\x7f\x01\x7f'
+# i32.const, local.get and i32.clz, i32.add, i32.popcnt.
+MOVED_CONSTANT = b'\x41\x02\x20\0\x67\x6a\x69'
+
+
+def die(tag, attributes=(), children=()):
+    # Every attribute is four bytes wide, so a DIE's values can be read back
+    # from the same description.
+    return tag, attributes, children
+
+
+class Module:
+    # Functions are (type, instructions) with no locals. The first one's
+    # instructions start at 3 in the code section, after the function count,
+    # the body's size and its local count. Lines are sequences of
+    # (address, line, flags...) rows, the last of which ends its sequence. The
+    # root is a unit's DIE, or a list of them for several units.
+    def __init__(self, functions, root, lines=None, ranges=None):
+        self.functions = functions
+        self.root = root
+        self.lines = lines
+        self.ranges = ranges
+
+    def units(self):
+        return self.root if isinstance(self.root, list) else [self.root]
+
+    def encode(self):
+        count = uleb(len(self.functions))
+        code = b''.join(uleb(len(body) + 2) + b'\0' + body + b'\x0b'
+                        for _, body in self.functions)
+        abbrev = bytearray()
+        units = b''
+        codes = 0
+
+        def visit(node):
+            nonlocal codes
+            tag, attributes, children = node
+            codes += 1
+            # Codes and tags are written as single bytes.
+            assert codes < 128 and tag < 128
+            abbrev.extend([codes, tag, 1 if children else 0])
+            info.append(codes)
+            for attribute, form, value in attributes:
+                abbrev.extend([attribute, form])
+                info.extend(struct.pack('<I', value))
+            abbrev.extend([0, 0])
+            for child in children:
+                visit(child)
+            if children:
+                info.append(0)
+
+        for root in self.units():
+            info = bytearray()
+            visit(root)
+            unit = struct.pack('<HIB', 4, 0, 4) + info
+            units += struct.pack('<I', len(unit)) + unit
+        # Function indexes, and the digit in each export's name.
+        assert len(self.functions) <= 10
+        result = (b'\0asm\x01\0\0\0'
+                  + section(1, count + b''.join(kind for kind, _ in self.functions))
+                  + section(3, count + bytes(range(len(self.functions))))
+                  + section(7, count + b''.join(
+                      b'\x02f' + bytes([48 + i, 0, i])
+                      for i in range(len(self.functions))))
+                  + section(10, count + code)
+                  + custom('.debug_abbrev', bytes(abbrev) + b'\0')
+                  + custom('.debug_info', units))
+        if self.lines is not None:
+            result += custom('.debug_line', line_table(self.lines))
+        if self.ranges is not None:
+            result += custom('.debug_ranges', b''.join(
+                struct.pack('<II', *range) for range in self.ranges))
+        return result
+
+
+class Relocated:
+    def __init__(self, data, module, dump):
+        info = data['.debug_info']
+        # One tuple of attribute values for each DIE, in order.
+        self.dies = []
+        offset = 0
+
+        def visit(node):
+            nonlocal offset
+            _, attributes, children = node
+            offset += 1
+            self.dies.append(tuple(
+                number(info, offset + 4 * i) for i in range(len(attributes))))
+            offset += 4 * len(attributes)
+            for child in children:
+                visit(child)
+            if children:
+                offset += 1
+
+        for root in module.units():
+            # The unit's header.
+            offset += 11
+            visit(root)
+        ranges = data.get('.debug_ranges', b'')
+        self.ranges = [struct.unpack_from('<II', ranges, offset)
+                       for offset in range(0, len(ranges), 8)]
+        # (address, line, flags...) for each row, without is_stmt.
+        self.rows = [
+            (int(address, 16), int(line),
+             *(flag for flag in flags.split() if flag != 'is_stmt'))
+            for address, line, flags in re.findall(
+                r'^ *0x([0-9a-f]{16}) +(\d+) +\d+ +\d+ +\d+ +\d+ *(.*)$',
+                dump, re.MULTILINE)]
+
+
+def line_table(sequences):
+    header = (bytes([1, 1, 1, 0xfb, 14, 13])
+              + bytes([0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1])
+              + b'\0' + b'a.c\0\0\0\0' + b'\0')
+    program = bytearray()
+    for rows in sequences:
+        line = 1
+        for index, (address, new_line, *flags) in enumerate(rows):
+            program += b'\0\x05\x02' + struct.pack('<I', address)
+            # DW_LNS_advance_line takes a signed LEB, written as one byte.
+            assert -64 <= new_line - line < 64
+            program += b'\x03' + bytes([(new_line - line) & 0x7f])
+            line = new_line
+            program += bytes(flags)
+            program += b'\0\x01\x01' if index == len(rows) - 1 else b'\x01'
+    data = struct.pack('<HI', 4, len(header)) + header + bytes(program)
+    return struct.pack('<I', len(data)) + data
+
+
+def scoped_module():
+    # nop 3, call 4, call 6, nop 8, call 9, and the function ends at 12. An
+    # inlined call is over [8, 11).
+    return Module([(NULLARY, b'\x01\x10\0\x10\0\x01\x10\0')],
+                  die(UNIT, [(STMT_LIST, SEC_OFFSET, 0)], [
+                      die(INLINED, [(LOW_PC, ADDR, 8), (HIGH_PC, DATA4, 3)])]),
+                  lines=[[(3, 10), (8, 20), (11, 0), (12, 0)]])
 
 
 def make_module(grow, public_section='.debug_pubnames'):
