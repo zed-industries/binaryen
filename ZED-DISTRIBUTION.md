@@ -15,6 +15,9 @@ must pass the focused DWARF regressions against the packaged tools before a
 release is published. The workflow can also be dispatched on `main`; published
 assets are never overwritten by the workflow.
 
+Upstream's `create_release.yml` is not kept. It runs on any pushed tag and
+uploads differently built archives under the same names, replacing these.
+
 For source commit `<sha>` (the full 40-character Git SHA):
 
 - `wasm-opt --version` reports `wasm-opt version 134-zed-<sha>`.
