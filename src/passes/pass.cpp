@@ -106,6 +106,10 @@ void PassRegistry::registerPasses() {
                "optimizes where we removed",
                createDAEOptimizingPass);
   registerPass("dae2", "Experimental reimplementation of DAE", createDAE2Pass);
+  registerPass("dae2-optimizing",
+               "Experimental reimplementation of DAE, and optimizes where we "
+               "removed",
+               createDAE2OptimizingPass);
   registerPass("abstract-type-refining",
                "refine and merge abstract (never-created) types",
                createAbstractTypeRefiningPass);
@@ -129,6 +133,10 @@ void PassRegistry::registerPasses() {
   registerPass("cfp-reftest",
                "propagate constant struct field values, using ref.test",
                createConstantFieldPropagationRefTestPass);
+  registerPass("constant-arrays-to-data",
+               "convert constant array.new_fixed to array.new_data when it is "
+               "smaller",
+               createConstantArraysToDataPass);
   registerPass("constraint-analysis",
                "finds and uses mathematical constraints on locals",
                createConstraintAnalysisPass);
@@ -286,6 +294,9 @@ void PassRegistry::registerPasses() {
   registerPass("mark-js-called",
                "mark js called functions (using configureAll) as doing so",
                createMarkJSCalledPass);
+  registerPass("mark-noreturn",
+               "mark functions that do not return, enabling later opts",
+               createMarkNoReturnPass);
   registerPass("memory64-lowering",
                "lower loads and stores to a 64-bit memory to instead use a "
                "32-bit one",
@@ -303,7 +314,7 @@ void PassRegistry::registerPasses() {
   registerPass(
     "merge-blocks", "merges blocks to their parents", createMergeBlocksPass);
   registerPass("merge-similar-functions",
-               "merges similar functions when benefical",
+               "merges similar functions when beneficial",
                createMergeSimilarFunctionsPass);
   registerPass(
     "merge-locals", "merges locals when beneficial", createMergeLocalsPass);
@@ -331,6 +342,9 @@ void PassRegistry::registerPasses() {
   registerPass("monomorphize-always",
                "creates specialized versions of functions (even if unhelpful)",
                createMonomorphizeAlwaysPass);
+  registerPass("multi-heap2local",
+               "cleanly separate multiple heap allocations to a single local",
+               createMultiHeap2LocalPass);
   registerPass("multi-memory-lowering",
                "combines multiple memories into a single memory",
                createMultiMemoryLoweringPass);
@@ -367,6 +381,9 @@ void PassRegistry::registerPasses() {
   registerPass("optimize-instructions",
                "optimizes instruction combinations",
                createOptimizeInstructionsPass);
+  registerPass("optimize-noreturn",
+               "optimizes calls to @binaryen.noreturn functions",
+               createOptimizeNoReturnPass);
 // Outlining currently relies on LLVM's SuffixTree, which we can't rely upon
 // when building Binaryen for Emscripten.
 #ifndef SKIP_OUTLINING
@@ -375,8 +392,6 @@ void PassRegistry::registerPasses() {
   registerPass("pick-load-signs",
                "pick load signs based on their uses",
                createPickLoadSignsPass);
-  registerPass(
-    "poppify", "Transform Binaryen IR into Poppy IR", createPoppifyPass);
   registerPass("post-emscripten",
                "miscellaneous optimizations for Emscripten-generated code",
                createPostEmscriptenPass);
@@ -420,14 +435,21 @@ void PassRegistry::registerPasses() {
   registerPass("remove-non-js-ops",
                "removes operations incompatible with js",
                createRemoveNonJSOpsPass);
+  registerPass("relax-nullability",
+               "make private function params, locals, struct fields, tags, and "
+               "globals nullable, inserting ref.as_non_null where demanded",
+               createRelaxNullabilityPass);
   registerPass("remove-relaxed-simd",
                "replaces relaxed SIMD instructions with unreachable",
                createRemoveRelaxedSIMDPass);
+  registerPass("remove-empty-function-exports",
+               "removes exports of empty functions",
+               createRemoveEmptyFunctionExportsPass);
   registerPass("remove-exports",
                "removes exports using a wildcard",
                createRemoveExportsPass);
   registerPass("remove-imports",
-               "removes imports and replaces them with nops",
+               "removes imports using a wildcard and replaces them with nops",
                createRemoveImportsPass);
   registerPass("remove-memory-init",
                "removes memory initialization",
@@ -555,10 +577,17 @@ void PassRegistry::registerPasses() {
   registerPass("stack-check",
                "enforce limits on llvm's __stack_pointer global",
                createStackCheckPass);
+  registerPass("tail-call",
+               "convert calls in tail position to return calls",
+               createTailCallPass);
   registerPass("strip-debug",
                "strip debug info (including the names section)",
                createStripDebugPass);
   registerPass("strip-dwarf", "strip dwarf debug info", createStripDWARFPass);
+  registerPass("strip-refining-casts",
+               "remove casts on values flowing into slots whose declared type "
+               "the uncast value already satisfies",
+               createStripRefiningCastsPass);
   registerPass("strip-producers",
                "strip the wasm producers section",
                createStripProducersPass);
@@ -575,18 +604,14 @@ void PassRegistry::registerPasses() {
   registerPass("translate-to-exnref",
                "translate old Phase 3 EH instructions to new ones with exnref",
                createTranslateToExnrefPass);
-  registerPass("trap-mode-clamp",
-               "replace trapping operations with clamping semantics",
-               createTrapModeClamp);
-  registerPass("trap-mode-js",
-               "replace trapping operations with js semantics",
-               createTrapModeJS);
   registerPass("tuple-optimization",
                "optimize trivial tuples away",
                createTupleOptimizationPass);
   registerPass("type-finalizing",
                "mark all leaf types as final",
                createTypeFinalizingPass);
+  registerPass(
+    "type-generalizing", "generalize types", createTypeGeneralizingPass);
   registerPass("type-merging",
                "merge types to their supertypes where possible",
                createTypeMergingPass);
@@ -616,9 +641,6 @@ void PassRegistry::registerPasses() {
   registerTestPass("delete-branch-hints",
                    "delete branch hints using a list of instrumented IDs",
                    createDeleteBranchHintsPass);
-  registerTestPass("experimental-type-generalizing",
-                   "generalize types (not yet sound)",
-                   createTypeGeneralizingPass);
   registerTestPass("randomize-branch-hints",
                    "randomize branch hints (for fuzzing)",
                    createRandomizeBranchHintsPass);
@@ -668,6 +690,8 @@ void PassRunner::addDefaultFunctionOptimizationPasses() {
     addIfNoDWARFIssues("local-cse");
     // TODO: add rereloop etc. here
   }
+  // Add unreachables on noreturn calls before DCE, so DCE cleans them up.
+  addIfNoDWARFIssues("optimize-noreturn");
   addIfNoDWARFIssues("dce");
   addIfNoDWARFIssues("remove-unused-names");
   addIfNoDWARFIssues("remove-unused-brs");
@@ -709,6 +733,7 @@ void PassRunner::addDefaultFunctionOptimizationPasses() {
   // simplify-locals opens opportunities for optimizations
   addIfNoDWARFIssues("remove-unused-brs");
   if (options.optimizeLevel > 1 && wasm->features.hasGC()) {
+    addIfNoDWARFIssues("multi-heap2local");
     addIfNoDWARFIssues("heap2local");
   }
   // if we are willing to work hard, also optimize copies before coalescing
@@ -739,8 +764,11 @@ void PassRunner::addDefaultFunctionOptimizationPasses() {
   addIfNoDWARFIssues(
     "remove-unused-brs"); // coalesce-locals opens opportunities
   addIfNoDWARFIssues(
-    "remove-unused-names");           // remove-unused-brs opens opportunities
-  addIfNoDWARFIssues("merge-blocks"); // clean up remove-unused-brs new blocks
+    "remove-unused-names"); // remove-unused-brs opens opportunities
+  if (options.optimizeLevel >= 3 || options.shrinkLevel >= 1) {
+    addIfNoDWARFIssues("constraint-analysis");
+  }
+  addIfNoDWARFIssues("merge-blocks"); // clean up new blocks from last passes
   // late propagation
   if (options.optimizeLevel >= 3 || options.shrinkLevel >= 2) {
     addIfNoDWARFIssues("precompute-propagate");
@@ -773,6 +801,10 @@ void PassRunner::addDefaultGlobalOptimizationPrePasses() {
   if (wasm->features.hasGC() && options.optimizeLevel >= 2) {
     if (options.worldMode == WorldMode::Closed) {
       addIfNoDWARFIssues("type-refining");
+      // TODO: Replace signature-pruning with dae2 once dae2 supports constant
+      // parameter propagation (which signature-pruning currently performs when
+      // there are no tables). Running pruning here in PrePasses removes dead
+      // parameters and vtable ref.funcs before gto and cfp.
       addIfNoDWARFIssues("signature-pruning");
       addIfNoDWARFIssues("signature-refining");
     }
@@ -786,7 +818,6 @@ void PassRunner::addDefaultGlobalOptimizationPrePasses() {
     }
     addIfNoDWARFIssues("remove-unused-module-elements");
     if (options.worldMode == WorldMode::Closed) {
-      addIfNoDWARFIssues("remove-unused-types");
       // Allow ref.tests in cfp if we are aggressively optimizing for speed.
       if (options.optimizeLevel >= 3) {
         addIfNoDWARFIssues("cfp-reftest");
@@ -817,10 +848,28 @@ void PassRunner::add(std::string passName, std::optional<std::string> passArg) {
 
 void PassRunner::addDefaultGlobalOptimizationPostPasses() {
   if (options.optimizeLevel >= 2 || options.shrinkLevel >= 1) {
+    // TODO: Replace dae and dae-optimizing with dae2 and dae2-optimizing
+    // once dae2 supports direct-call constant argument propagation and
+    // parameter/return type refinement. Running constant propagation and
+    // type refinement here before inlining shrinks callers and unlocks more
+    // inlining and cast optimizations.
     addIfNoDWARFIssues("dae-optimizing");
   }
   if (options.optimizeLevel >= 2 || options.shrinkLevel >= 2) {
     addIfNoDWARFIssues("inlining-optimizing");
+  }
+  // Run dae2-optimizing after inlining to prune dead parameters and results
+  // across direct and indirect calls, including forwarding cycles, that
+  // function optimizations and inlining exposed. Gate on closed-world GC
+  // for now because without both, dae2 cannot rewrite referenced function
+  // types and only optimizes unreferenced functions that dae-optimizing
+  // already covers.
+  // TODO: Enable this for open-world and non-GC modules once dae2 replaces
+  // dae-optimizing above (and consider moving dae2-optimizing before
+  // inlining once it replaces dae-optimizing).
+  if (wasm->features.hasGC() && options.worldMode == WorldMode::Closed &&
+      (options.optimizeLevel >= 2 || options.shrinkLevel >= 1)) {
+    addIfNoDWARFIssues("dae2-optimizing");
   }
 
   // Optimizations show more functions as duplicate, so run this here in Post.
@@ -838,6 +887,14 @@ void PassRunner::addDefaultGlobalOptimizationPostPasses() {
     addIfNoDWARFIssues("simplify-globals");
   }
   addIfNoDWARFIssues("remove-unused-module-elements");
+  if (options.lastOpts && wasm->features.hasGC() &&
+      wasm->features.hasBulkMemory() &&
+      (options.optimizeLevel >= 2 || options.shrinkLevel >= 1)) {
+    // Converting array.new_fixed to array.new_data inhibits optimizations that
+    // need constant expressions or know the contents of the array (and
+    // OptimizeInstructions may undo it), so only do it at the very end.
+    addIfNoDWARFIssues("constant-arrays-to-data");
+  }
   if (options.optimizeLevel >= 2 && wasm->features.hasStrings()) {
     // Gather strings to globals right before reorder-globals, which will then
     // sort them properly.
@@ -1035,6 +1092,10 @@ void PassRunner::runPassOnFunction(Pass* pass, Function* func) {
   assert(pass->isFunctionParallel());
 
   if (options.passesToSkip.contains(pass->name)) {
+    return;
+  }
+
+  if (!pass->runsOnFunction(func)) {
     return;
   }
 

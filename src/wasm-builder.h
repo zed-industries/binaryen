@@ -20,6 +20,7 @@
 #include "ir/manipulation.h"
 #include "parsing.h"
 #include "wasm.h"
+#include <concepts>
 #include <optional>
 
 namespace wasm {
@@ -47,7 +48,7 @@ public:
                                                 Type type,
                                                 std::vector<Type>&& vars,
                                                 Expression* body = nullptr) {
-    assert(type.isSignature() && type.isNonNullable());
+    assert(type.isSignature() && type.isNonNullableRef());
     auto func = std::make_unique<Function>();
     func->name = name;
     func->type = type;
@@ -206,11 +207,7 @@ public:
   }
 
   template<typename T>
-  using bool_if_not_expr_t =
-    std::enable_if_t<std::negation_v<std::is_convertible<T, Expression*>>,
-                     bool>;
-
-  template<typename T, bool_if_not_expr_t<T> = true>
+    requires(!std::convertible_to<T, Expression*>)
   Block* makeBlock(const T& items, std::optional<Type> type = std::nullopt) {
     auto* ret = wasm.allocator.alloc<Block>();
     ret->list.set(items);
@@ -218,7 +215,8 @@ public:
     return ret;
   }
 
-  template<typename T, bool_if_not_expr_t<T> = true>
+  template<typename T>
+    requires(!std::convertible_to<T, Expression*>)
   Block* makeBlock(Name name,
                    const T& items,
                    std::optional<Type> type = std::nullopt) {
@@ -1294,7 +1292,8 @@ public:
                            Expression* ref,
                            Expression* start = nullptr,
                            Expression* end = nullptr) {
-    assert((start && end) != (op == StringNewFromCodePoint));
+    assert((start && end) !=
+           (op == StringNewFromCodePoint || op == StringNewFromCharCode));
     auto* ret = wasm.allocator.alloc<StringNew>();
     ret->op = op;
     ret->ref = ref;
@@ -1434,12 +1433,23 @@ public:
     ret->finalize();
     return ret;
   }
-  StackSwitch*
-  makeStackSwitch(Name tag, ExpressionList&& operands, Expression* cont) {
+  StackSwitch* makeStackSwitch(Name tag,
+                               ExpressionList&& operands,
+                               Expression* cont,
+                               HeapType contType) {
     auto* ret = wasm.allocator.alloc<StackSwitch>();
     ret->tag = tag;
     ret->operands = std::move(operands);
     ret->cont = cont;
+    // Compute the result type from the type immediate so
+    // `getMaximallyUninhabitable` called from `finalize` has a valid starting
+    // point in case `cont` is null.
+    auto params = contType.getContinuation().type.getSignature().params;
+    assert(params.size() > 0);
+    auto lastParam = params[params.size() - 1];
+    assert(lastParam.isContinuation());
+    ret->type =
+      lastParam.getHeapType().getContinuation().type.getSignature().params;
     ret->finalize();
     return ret;
   }
@@ -1474,6 +1484,13 @@ public:
     return ret;
   }
 
+  Publish* makePublish(Expression* ref) {
+    auto* ret = wasm.allocator.alloc<Publish>();
+    ret->ref = ref;
+    ret->finalize();
+    return ret;
+  }
+
   // Additional helpers
 
   Drop* makeDrop(Expression* value) {
@@ -1500,18 +1517,23 @@ public:
       return makeRefI31(makeConst(value.geti31()),
                         type.getHeapType().getShared());
     }
+    if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::any)) {
+      // The only constant anyrefs are internalized strings.
+      auto externalized = value.externalize();
+      assert(externalized.isString());
+      return makeRefAs(AnyConvertExtern, makeConstantExpression(externalized));
+    }
     if (type.isString()) {
       // The string is already WTF-16, but we need to convert from `Literals` to
       // actual string.
       std::stringstream wtf16;
-      for (auto c : value.getGCData()->values) {
+      for (auto c : value.getGCData()->getLiterals()) {
         auto u = c.getInteger();
         assert(u < 0x10000);
         wtf16 << uint8_t(u & 0xFF);
         wtf16 << uint8_t(u >> 8);
       }
-      // TODO: Use wtf16.view() once we have C++20.
-      return makeStringConst(wtf16.str());
+      return makeStringConst(wtf16.view());
     }
     if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::ext)) {
       return makeRefAs(ExternConvertAny,
@@ -1594,9 +1616,10 @@ public:
     return blockify(blockify(any, append), args...);
   }
 
-  // ensure a node is a block, if it isn't already, and optionally append to the
-  // block this variant sets a name for the block, so it will not reuse a block
-  // already named
+  // Ensure a node is a block, if it isn't already, and optionally append to the
+  // block. This variant sets a name for the block, so it will not reuse a block
+  // already named or one whose trailing element cannot supply the requested
+  // concrete type.
   Block* blockifyWithName(Expression* any,
                           Name name,
                           Expression* append = nullptr,
@@ -1605,7 +1628,15 @@ public:
     if (any) {
       block = any->dynCast<Block>();
     }
-    if (!block || block->name.is()) {
+    bool canReuse = block && !block->name.is();
+    if (canReuse && !append && type && type->isConcrete()) {
+      // A block with a concrete type must end in an expression of a compatible
+      // type (or unreachable). An unnamed unreachable block can end in a dead
+      // none-typed instruction, so wrap it instead of reusing it.
+      canReuse = !block->list.empty() &&
+                 Type::isSubType(block->list.back()->type, *type);
+    }
+    if (!canReuse) {
       block = makeBlock(name, any);
     } else {
       block->name = name;
@@ -1650,7 +1681,7 @@ public:
     if (curr->type.isTuple() && curr->type.isDefaultable()) {
       return maybeWrap(makeConstantExpression(Literal::makeZeros(curr->type)));
     }
-    if (curr->type.isNullable()) {
+    if (curr->type.isNullableRef()) {
       return maybeWrap(
         ExpressionManipulator::refNull(curr, curr->type.getHeapType()));
     }

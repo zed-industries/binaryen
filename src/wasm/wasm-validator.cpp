@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <concepts>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -27,7 +28,6 @@
 #include "ir/intrinsics.h"
 #include "ir/local-structural-dominance.h"
 #include "ir/module-utils.h"
-#include "ir/stack-utils.h"
 #include "ir/utils.h"
 #include "support/colors.h"
 #include "support/mixed_arena.h"
@@ -41,10 +41,8 @@ namespace wasm {
 namespace {
 
 // Print anything that can be streamed to an ostream
-template<typename T,
-         typename std::enable_if<!std::is_base_of<
-           Expression,
-           typename std::remove_pointer<T>::type>::value>::type* = nullptr>
+template<typename T>
+  requires(!std::derived_from<std::remove_pointer_t<T>, Expression>)
 inline std::ostream&
 printModuleComponent(T curr, std::ostringstream& stream, Module& wasm) {
   stream << curr << std::endl;
@@ -250,6 +248,10 @@ void validateExactReferences(Module& module, ValidationInfo& info) {
     return;
   }
 
+  // TODO: This only checks directly exposed root types. To catch all invalid
+  // public exact references (such as types reachable from exposed types or
+  // subtypes of exposed `funcref` in open-world mode), we should check all
+  // public heap types if we can do so without making validation too expensive.
   for (auto& [type, _] : ModuleUtils::getExposedPublicHeapTypes(module)) {
     for (auto child : type.getTypeChildren()) {
       if (child.isExact()) {
@@ -331,13 +333,6 @@ struct FunctionValidator : public WalkerPass<PostWalker<FunctionValidator>> {
 public:
   // visitors
 
-  void validatePoppyExpression(Expression* curr);
-
-  static void visitPoppyExpression(FunctionValidator* self,
-                                   Expression** currp) {
-    self->validatePoppyExpression(*currp);
-  }
-
   static void visitPreBlock(FunctionValidator* self, Expression** currp) {
     auto* curr = (*currp)->cast<Block>();
     if (curr->name.is()) {
@@ -346,8 +341,6 @@ public:
   }
 
   void visitBlock(Block* curr);
-  void validateNormalBlockElements(Block* curr);
-  void validatePoppyBlockElements(Block* curr);
 
   static void visitPreLoop(FunctionValidator* self, Expression** currp) {
     auto* curr = (*currp)->cast<Loop>();
@@ -411,11 +404,6 @@ public:
     }
     if (curr->is<Loop>()) {
       self->pushTask(visitPreLoop, currp);
-    }
-    if (auto* func = self->getFunction()) {
-      if (func->profile == IRProfile::Poppy) {
-        self->pushTask(visitPoppyExpression, currp);
-      }
     }
 
     // Also verify that only allowed expressions end up in the situation where
@@ -570,6 +558,7 @@ public:
   void visitStructWait(StructWait* curr);
   void visitWaitqueueNew(WaitqueueNew* curr);
   void visitWaitqueueNotify(WaitqueueNotify* curr);
+  void visitPublish(Publish* curr);
   void visitStringNew(StringNew* curr);
   void visitStringConst(StringConst* curr);
   void visitStringMeasure(StringMeasure* curr);
@@ -600,6 +589,8 @@ private:
   bool shouldBeTrue(bool result, T curr, const char* text) {
     return info.shouldBeTrue(result, curr, text, getFunction());
   }
+
+  // Returns true if the assertion was met, i.e. returns !result.
   template<typename T>
   bool shouldBeFalse(bool result, T curr, const char* text) {
     return info.shouldBeFalse(result, curr, text, getFunction());
@@ -720,39 +711,6 @@ void FunctionValidator::noteLabelName(Name name) {
     "names in Binaryen IR must be unique - IR generators must ensure that");
 }
 
-void FunctionValidator::validatePoppyExpression(Expression* curr) {
-  if (curr->type == Type::unreachable) {
-    shouldBeTrue(StackUtils::mayBeUnreachable(curr),
-                 curr,
-                 "Only control flow structures and unreachable polymorphic"
-                 " instructions may be unreachable in Poppy IR");
-  }
-  if (Properties::isControlFlowStructure(curr)) {
-    // Check that control flow children (except If conditions) are blocks
-    if (auto* if_ = curr->dynCast<If>()) {
-      shouldBeTrue(
-        if_->condition->is<Pop>(), curr, "Expected condition to be a Pop");
-      shouldBeTrue(if_->ifTrue->is<Block>(),
-                   curr,
-                   "Expected control flow child to be a block");
-      shouldBeTrue(!if_->ifFalse || if_->ifFalse->is<Block>(),
-                   curr,
-                   "Expected control flow child to be a block");
-    } else if (!curr->is<Block>()) {
-      for (auto* child : ChildIterator(curr)) {
-        shouldBeTrue(child->is<Block>(),
-                     curr,
-                     "Expected control flow child to be a block");
-      }
-    }
-  } else {
-    // Check that all children are Pops
-    for (auto* child : ChildIterator(curr)) {
-      shouldBeTrue(child->is<Pop>(), curr, "Unexpected non-Pop child");
-    }
-  }
-}
-
 void FunctionValidator::visitBlock(Block* curr) {
   auto feats = curr->type.getFeatures();
   if (!shouldBeTrue(feats.isSubsetOf(getModule()->features),
@@ -779,9 +737,7 @@ void FunctionValidator::visitBlock(Block* curr) {
     breakTypes.erase(iter);
     // Check the tags of resume handlers that target this block as well.
     if (auto it = resumeInfos.find(curr->name); it != resumeInfos.end()) {
-      for (const auto& [resume, tag_, contResult] : it->second) {
-        // TODO: Captured structured references are a C++20 extension.
-        const auto& tag = tag_;
+      for (const auto& [resume, tag, contResult] : it->second) {
         // The tag's params must match the block results, except for the last
         // result, which must be a continuation type whose parameters match the
         // tag's results and whose results must be matched by the resumed
@@ -837,21 +793,9 @@ void FunctionValidator::visitBlock(Block* curr) {
     }
   }
 
-  auto* func = getFunction();
-  if (!shouldBeTrue(!!func, curr, "function not defined")) {
+  if (!shouldBeTrue(!!getFunction(), curr, "function not defined")) {
     return;
   }
-  switch (func->profile) {
-    case IRProfile::Normal:
-      validateNormalBlockElements(curr);
-      break;
-    case IRProfile::Poppy:
-      validatePoppyBlockElements(curr);
-      break;
-  }
-}
-
-void FunctionValidator::validateNormalBlockElements(Block* curr) {
   if (curr->list.size() > 1) {
     for (Index i = 0; i < curr->list.size() - 1; i++) {
       if (!shouldBeTrue(
@@ -891,51 +835,6 @@ void FunctionValidator::validateNormalBlockElements(Block* curr) {
   if (curr->type.isConcrete()) {
     shouldBeTrue(
       curr->list.size() > 0, curr, "block with a value must not be empty");
-  }
-}
-
-void FunctionValidator::validatePoppyBlockElements(Block* curr) {
-  StackSignature blockSig;
-  for (size_t i = 0; i < curr->list.size(); ++i) {
-    Expression* expr = curr->list[i];
-    if (!shouldBeTrue(
-          !expr->is<Pop>(), expr, "Unexpected top-level pop in block")) {
-      return;
-    }
-    StackSignature sig(expr);
-    if (!shouldBeTrue(blockSig.composes(sig),
-                      curr,
-                      "block element has incompatible type") &&
-        !info.quiet) {
-      getStream() << "(on index " << i << ":\n"
-                  << expr << "\n), required: " << sig.params << ", available: ";
-      if (blockSig.kind == StackSignature::Polymorphic) {
-        getStream() << "polymorphic, ";
-      }
-      getStream() << blockSig.results << "\n";
-      return;
-    }
-    blockSig += sig;
-  }
-  if (curr->type == Type::unreachable) {
-    shouldBeTrue(blockSig.kind == StackSignature::Polymorphic,
-                 curr,
-                 "unreachable block should have unreachable element");
-  } else {
-    if (!shouldBeTrue(
-          StackSignature::isSubType(
-            blockSig,
-            StackSignature(Type::none, curr->type, StackSignature::Fixed)),
-          curr,
-          "block contents should satisfy block type") &&
-        !info.quiet) {
-      getStream() << "contents: " << blockSig.results
-                  << (blockSig.kind == StackSignature::Polymorphic
-                        ? " [polymorphic]"
-                        : "")
-                  << "\n"
-                  << "expected: " << curr->type << "\n";
-    }
   }
 }
 
@@ -1140,9 +1039,12 @@ void FunctionValidator::visitCallIndirect(CallIndirect* curr) {
 }
 
 void FunctionValidator::visitConst(Const* curr) {
-  shouldBeTrue(curr->type.getFeatures().isSubsetOf(getModule()->features),
-               curr,
-               "all used features should be allowed");
+  auto required = curr->type.getFeatures();
+  if (!shouldBeTrue(required.isSubsetOf(getModule()->features),
+                    curr,
+                    "Const type requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), required) << '\n';
+  }
 }
 
 void FunctionValidator::visitLocalGet(LocalGet* curr) {
@@ -1222,7 +1124,7 @@ void FunctionValidator::visitLoad(Load* curr) {
     case MemoryOrder::AcqRel: {
       shouldBeTrue(getModule()->features.hasAcquireReleaseAtomics(),
                    curr,
-                   "Acquire/release operations require relaxed atomics "
+                   "Acquire/release operations require acquire-release atomics "
                    "[--enable-acquire-release-atomics]");
       break;
     }
@@ -1241,6 +1143,11 @@ void FunctionValidator::visitLoad(Load* curr) {
     shouldBeTrue(getModule()->features.hasSIMD(),
                  curr,
                  "SIMD operations require SIMD [--enable-simd]");
+  }
+  if (curr->type == Type::f32 && curr->bytes == 2) {
+    shouldBeTrue(getModule()->features.hasFP16(),
+                 curr,
+                 "FP16 operations require FP16 [--enable-fp16]");
   }
   validateMemBytes(curr->bytes, curr->type, curr);
   validateOffset(curr->offset, memory, curr);
@@ -1274,7 +1181,7 @@ void FunctionValidator::visitStore(Store* curr) {
     case MemoryOrder::AcqRel: {
       shouldBeTrue(getModule()->features.hasAcquireReleaseAtomics(),
                    curr,
-                   "Acquire/release operations require relaxed atomics "
+                   "Acquire/release operations require acquire-release atomics "
                    "[--enable-acquire-release-atomics]");
       break;
     }
@@ -1293,6 +1200,11 @@ void FunctionValidator::visitStore(Store* curr) {
     shouldBeTrue(getModule()->features.hasSIMD(),
                  curr,
                  "SIMD operations require SIMD [--enable-simd]");
+  }
+  if (curr->valueType == Type::f32 && curr->bytes == 2) {
+    shouldBeTrue(getModule()->features.hasFP16(),
+                 curr,
+                 "FP16 operations require FP16 [--enable-fp16]");
   }
   validateMemBytes(curr->bytes, curr->valueType, curr);
   validateOffset(curr->offset, memory, curr);
@@ -1326,7 +1238,7 @@ void FunctionValidator::visitAtomicRMW(AtomicRMW* curr) {
     case MemoryOrder::AcqRel: {
       shouldBeTrue(getModule()->features.hasAcquireReleaseAtomics(),
                    curr,
-                   "Acquire/release operations require relaxed atomics "
+                   "Acquire/release operations require acquire-release atomics "
                    "[--enable-acquire-release-atomics]");
       break;
     }
@@ -1374,7 +1286,7 @@ void FunctionValidator::visitAtomicCmpxchg(AtomicCmpxchg* curr) {
     case MemoryOrder::AcqRel: {
       shouldBeTrue(getModule()->features.hasAcquireReleaseAtomics(),
                    curr,
-                   "Acquire/release operations require relaxed atomics "
+                   "Acquire/release operations require acquire-release atomics "
                    "[--enable-acquire-release-atomics]");
       break;
     }
@@ -1479,7 +1391,7 @@ void FunctionValidator::visitAtomicFence(AtomicFence* curr) {
     case MemoryOrder::AcqRel: {
       shouldBeTrue(getModule()->features.hasAcquireReleaseAtomics(),
                    curr,
-                   "Acquire/release operations require relaxed atomics "
+                   "Acquire/release operations require acquire-release atomics "
                    "[--enable-acquire-release-atomics]");
       break;
     }
@@ -2151,9 +2063,12 @@ void FunctionValidator::visitBinary(Binary* curr) {
     case InvalidBinary:
       WASM_UNREACHABLE("invliad binary op");
   }
-  shouldBeTrue(Features::get(curr->op).isSubsetOf(getModule()->features),
-               curr,
-               "all used features should be allowed");
+  auto required = Features::get(curr->op);
+  if (!shouldBeTrue(required.isSubsetOf(getModule()->features),
+                    curr,
+                    "Binary operation requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), required) << '\n';
+  }
 }
 
 void FunctionValidator::visitUnary(Unary* curr) {
@@ -2376,6 +2291,13 @@ void FunctionValidator::visitUnary(Unary* curr) {
     case FloorVecF16x8:
     case TruncVecF16x8:
     case NearestVecF16x8:
+    case PromoteLowVecF16x8ToVecF32x4:
+    case DemoteZeroVecF32x4ToVecF16x8:
+    case DemoteZeroVecF64x2ToVecF16x8:
+    case TruncSatSVecF16x8ToVecI16x8:
+    case TruncSatUVecF16x8ToVecI16x8:
+    case ConvertSVecI16x8ToVecF16x8:
+    case ConvertUVecI16x8ToVecF16x8:
       shouldBeTrue(getModule()->features.hasFP16(),
                    curr,
                    "FP16 operations require FP16 [--enable-fp16]");
@@ -2430,17 +2352,10 @@ void FunctionValidator::visitUnary(Unary* curr) {
     case TruncSatZeroUVecF64x2ToVecI32x4:
     case DemoteZeroVecF64x2ToVecF32x4:
     case PromoteLowVecF32x4ToVecF64x2:
-    case PromoteLowVecF16x8ToVecF32x4:
-    case DemoteZeroVecF32x4ToVecF16x8:
-    case DemoteZeroVecF64x2ToVecF16x8:
     case RelaxedTruncSVecF32x4ToVecI32x4:
     case RelaxedTruncUVecF32x4ToVecI32x4:
     case RelaxedTruncZeroSVecF64x2ToVecI32x4:
     case RelaxedTruncZeroUVecF64x2ToVecI32x4:
-    case TruncSatSVecF16x8ToVecI16x8:
-    case TruncSatUVecF16x8ToVecI16x8:
-    case ConvertSVecI16x8ToVecF16x8:
-    case ConvertUVecI16x8ToVecF16x8:
       shouldBeEqual(curr->type, Type(Type::v128), curr, "expected v128 type");
       shouldBeEqual(
         curr->value->type, Type(Type::v128), curr, "expected v128 operand");
@@ -2461,9 +2376,12 @@ void FunctionValidator::visitUnary(Unary* curr) {
     case InvalidUnary:
       WASM_UNREACHABLE("invalid unary op");
   }
-  shouldBeTrue(Features::get(curr->op).isSubsetOf(getModule()->features),
-               curr,
-               "all used features should be allowed");
+  auto required = Features::get(curr->op);
+  if (!shouldBeTrue(required.isSubsetOf(getModule()->features),
+                    curr,
+                    "Unary operation requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), required) << '\n';
+  }
 }
 
 void FunctionValidator::visitSelect(Select* curr) {
@@ -2580,11 +2498,11 @@ void FunctionValidator::visitRefNull(RefNull* curr) {
     getStream() << getMissingFeaturesList(*getModule(), feats) << '\n';
   }
   if (!shouldBeTrue(
-        curr->type.isNullable(), curr, "ref.null types must be nullable")) {
+        curr->type.isNullableRef(), curr, "ref.null types must be nullable")) {
     return;
   }
   shouldBeTrue(
-    curr->type.isNull(), curr, "ref.null must have a bottom heap type");
+    curr->type.isBottomRef(), curr, "ref.null must have a bottom heap type");
 }
 
 void FunctionValidator::visitRefIsNull(RefIsNull* curr) {
@@ -2615,7 +2533,7 @@ void FunctionValidator::visitRefAs(RefAs* curr) {
     case AnyConvertExtern: {
       shouldBeTrue(getModule()->features.hasGC(),
                    curr,
-                   "any.convert_extern requries GC [--enable-gc]");
+                   "any.convert_extern requires GC [--enable-gc]");
       if (curr->type == Type::unreachable) {
         return;
       }
@@ -2629,7 +2547,7 @@ void FunctionValidator::visitRefAs(RefAs* curr) {
     case ExternConvertAny: {
       shouldBeTrue(getModule()->features.hasGC(),
                    curr,
-                   "extern.convert_any requries GC [--enable-gc]");
+                   "extern.convert_any requires GC [--enable-gc]");
       if (curr->type == Type::unreachable) {
         return;
       }
@@ -2650,7 +2568,7 @@ void FunctionValidator::visitRefFunc(RefFunc* curr) {
   shouldBeTrue(!getFunction() || getModule()->features.hasReferenceTypes(),
                curr,
                "ref.func requires reference-types [--enable-reference-types]");
-  if (!shouldBeTrue(curr->type.isNonNullable(),
+  if (!shouldBeTrue(curr->type.isNonNullableRef(),
                     curr,
                     "ref.func should have a non-nullable reference type")) {
     return;
@@ -3158,7 +3076,7 @@ void FunctionValidator::visitRefI31(RefI31* curr) {
     return;
   }
 
-  if (!shouldBeTrue(curr->type.isNonNullable(),
+  if (!shouldBeTrue(curr->type.isNonNullableRef(),
                     curr,
                     "ref.i31 should have a non-nullable reference type")) {
     return;
@@ -3230,16 +3148,26 @@ void FunctionValidator::visitRefTest(RefTest* curr) {
 }
 
 void FunctionValidator::visitRefCast(RefCast* curr) {
-  shouldBeTrue(
-    getModule()->features.hasGC(), curr, "ref.cast requires gc [--enable-gc]");
+  // Allow RefCast to string (and to noextern or unreachable, which casts to
+  // string can be refinalized to) when strings are enabled without GC, so
+  // lifted JS string casts validate without requiring GC. Otherwise, RefCast
+  // requires GC to be enabled.
+  bool isStringCast = curr->type.isString() ||
+                      curr->type == Type::unreachable ||
+                      (curr->type.isRef() &&
+                       curr->type.getHeapType().isMaybeShared(HeapType::noext));
+  shouldBeTrue(getModule()->features.hasGC() ||
+                 (isStringCast && getModule()->features.hasStrings()),
+               curr,
+               "ref.cast requires gc [--enable-gc]");
 
   // Require descriptors to be valid even if the ref is unreachable.
   if (curr->desc && curr->desc->type != Type::unreachable) {
     auto descType = curr->desc->type;
-    bool isNull = descType.isNull();
+    bool isBottom = descType.isBottomRef();
     bool isDescriptor =
       descType.isRef() && descType.getHeapType().getDescribedType();
-    shouldBeTrue(isNull || isDescriptor,
+    shouldBeTrue(isBottom || isDescriptor,
                  curr,
                  "ref.cast_desc_eq descriptor must be a descriptor reference");
   }
@@ -3262,7 +3190,7 @@ void FunctionValidator::visitRefCast(RefCast* curr) {
     "ref.cast target type and ref type must have a common supertype");
   // We should never have a nullable cast of a non-nullable reference, since
   // that unnecessarily loses type information.
-  shouldBeTrue(curr->ref->type.isNullable() || curr->type.isNonNullable(),
+  shouldBeTrue(curr->ref->type.isNullableRef() || curr->type.isNonNullableRef(),
                curr,
                "ref.cast null of non-nullable references are not allowed");
 
@@ -3386,8 +3314,8 @@ void FunctionValidator::visitBrOn(BrOn* curr) {
                       curr,
                       "br_on_cast_desc_eq* cast exactness should match "
                       "descriptor exactness");
-        shouldBeTrue(curr->ref->type.isNullable() ||
-                       curr->castType.isNonNullable(),
+        shouldBeTrue(curr->ref->type.isNullableRef() ||
+                       curr->castType.isNonNullableRef(),
                      curr,
                      "br_on_cast_desc_eq* with non-nullable ref should have "
                      "non-nullable cast type");
@@ -3425,7 +3353,7 @@ void FunctionValidator::visitStructNew(StructNew* curr) {
   if (curr->type == Type::unreachable) {
     return;
   }
-  if (!shouldBeTrue(curr->type.isNonNullable(),
+  if (!shouldBeTrue(curr->type.isNonNullableRef(),
                     curr,
                     "struct.new should have a non-nullable reference type")) {
     return;
@@ -3496,7 +3424,7 @@ void FunctionValidator::visitStructGet(StructGet* curr) {
                  curr,
                  "struct.atomic.get requires threads [--enable-threads]");
   }
-  if (curr->type == Type::unreachable || curr->ref->type.isNull()) {
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef()) {
     return;
   }
   if (!shouldBeTrue(curr->ref->type.isStruct(),
@@ -3679,53 +3607,109 @@ void FunctionValidator::visitStructCmpxchg(StructCmpxchg* curr) {
 }
 
 void FunctionValidator::visitStructWait(StructWait* curr) {
-  shouldBeTrue(
-    !getModule() || getModule()->features.hasSharedEverything(),
-    curr,
-    "struct.wait requires shared-everything [--enable-shared-everything]");
+  FeatureSet expected =
+    FeatureSet::GC | FeatureSet::SharedEverything | FeatureSet::ReferenceTypes;
+  if (!shouldBeTrue(expected.isSubsetOf(getModule()->features),
+                    curr,
+                    "struct.wait requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), expected) << '\n';
+  }
 
   shouldBeSubType(curr->waitqueue->type,
                   Type(HeapTypes::sharedWaitqueue, Nullable),
                   curr,
                   "struct.wait waitqueue must be a shared waitqueue reference");
-  shouldBeEqual(curr->expected->type,
-                Type(Type::BasicType::i32),
-                curr,
-                "struct.wait expected must be an i32");
-  shouldBeEqual(curr->timeout->type,
-                Type(Type::BasicType::i64),
-                curr,
-                "struct.wait timeout must be an i64");
+  shouldBeEqualOrFirstIsUnreachable(curr->timeout->type,
+                                    Type(Type::BasicType::i64),
+                                    curr,
+                                    "struct.wait timeout must be an i64");
 
-  // Checks to the ref argument's type are done in IRBuilder where we have the
-  // type annotation immediate available. We check that
-  // * The reference arg is a subtype of the type immediate
-  // * The index immediate is a valid field index of the type immediate (and
-  // thus valid for the reference's type too)
+  if (curr->ref->type == Type::unreachable || curr->ref->type.isBottomRef()) {
+    return;
+  }
+  if (!shouldBeTrue(curr->ref->type.isStruct(),
+                    curr->ref,
+                    "struct.wait ref must be a struct")) {
+    return;
+  }
+  const auto& fields = curr->ref->type.getHeapType().getStruct().fields;
+  if (!shouldBeTrue(
+        curr->index < fields.size(), curr, "out of bounds struct.wait field")) {
+    return;
+  }
+  auto& field = fields[curr->index];
+  if (!shouldBeFalse(
+        field.isPacked(), curr, "struct.wait field must not be packed")) {
+    return;
+  }
+
+  if (
+    !shouldBeTrue(
+      field.type == Type::i32 || field.type == Type::i64 ||
+        Type::isSubType(field.type,
+                        Type(HeapTypes::eq.getBasic(Shared), Nullable)),
+      curr,
+      R"(struct.wait control word field must be i32, i64 or a subtype of (ref null (shared eq)))")) {
+    return;
+  }
+
+  auto expectedType = field.type.isRef()
+                        ? Type(HeapTypes::eq.getBasic(Shared), Nullable)
+                        : field.type;
+  shouldBeSubType(curr->expected->type,
+                  expectedType,
+                  curr,
+                  "struct.wait expected value must match the field immediate");
 }
 
 void FunctionValidator::visitWaitqueueNew(WaitqueueNew* curr) {
-  shouldBeTrue(
-    !getModule() || getModule()->features.hasSharedEverything(),
-    curr,
-    "waitqueue.new requires shared-everything [--enable-shared-everything]");
+  FeatureSet expected =
+    FeatureSet::GC | FeatureSet::SharedEverything | FeatureSet::ReferenceTypes;
+  if (!shouldBeTrue(expected.isSubsetOf(getModule()->features),
+                    curr,
+                    "waitqueue.new requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), expected) << '\n';
+  }
 }
 
 void FunctionValidator::visitWaitqueueNotify(WaitqueueNotify* curr) {
-  shouldBeTrue(
-    !getModule() || getModule()->features.hasSharedEverything(),
-    curr,
-    "waitqueue.notify requires shared-everything [--enable-shared-everything]");
+  FeatureSet expected =
+    FeatureSet::GC | FeatureSet::SharedEverything | FeatureSet::ReferenceTypes;
+  if (!shouldBeTrue(expected.isSubsetOf(getModule()->features),
+                    curr,
+                    "waitqueue.notify requires additional features")) {
+    getStream() << getMissingFeaturesList(*getModule(), expected) << '\n';
+  }
 
   shouldBeSubType(
     curr->waitqueue->type,
     Type(HeapTypes::sharedWaitqueue, Nullable),
     curr,
     "waitqueue.notify waitqueue must be a shared waitqueue reference");
-  shouldBeEqual(curr->count->type,
-                Type(Type::BasicType::i32),
-                curr,
-                "waitqueue.notify count must be an i32");
+  shouldBeEqualOrFirstIsUnreachable(curr->count->type,
+                                    Type(Type::BasicType::i32),
+                                    curr,
+                                    "waitqueue.notify count must be an i32");
+}
+
+void FunctionValidator::visitPublish(Publish* curr) {
+  shouldBeTrue(
+    !getModule() || getModule()->features.hasSharedEverything(),
+    curr,
+    "publish requires shared-everything [--enable-shared-everything]");
+
+  shouldBeTrue(curr->ref->type == Type::unreachable || curr->ref->type.isRef(),
+               curr->ref,
+               "publish's argument should be a reference type");
+
+  if (curr->ref->type == Type::unreachable) {
+    shouldBeEqual(curr->type,
+                  Type(Type::unreachable),
+                  curr,
+                  "unreachable publish value must have unreachable type");
+  } else {
+    shouldBeEqual(curr->ref->type, curr->type, curr, "bad publish type");
+  }
 }
 
 void FunctionValidator::visitArrayNew(ArrayNew* curr) {
@@ -3736,7 +3720,7 @@ void FunctionValidator::visitArrayNew(ArrayNew* curr) {
   if (curr->type == Type::unreachable) {
     return;
   }
-  if (!shouldBeTrue(curr->type.isNonNullable(),
+  if (!shouldBeTrue(curr->type.isNonNullableRef(),
                     curr,
                     "array.new should have a non-nullable reference type")) {
     return;
@@ -3873,9 +3857,7 @@ void FunctionValidator::visitArrayGet(ArrayGet* curr) {
     curr->index->type, Type(Type::i32), curr, "array.get index must be an i32");
   const char* mustBeArray =
     "array.get target should be a specific array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -3899,9 +3881,7 @@ void FunctionValidator::visitArraySet(ArraySet* curr) {
     return;
   }
   const char* mustBeArray = "array.set target should be an array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -3934,9 +3914,7 @@ void FunctionValidator::visitArrayLoad(ArrayLoad* curr) {
     return;
   }
   const char* mustBeArray = "array load target should be an array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -3964,9 +3942,7 @@ void FunctionValidator::visitArrayStore(ArrayStore* curr) {
     return;
   }
   const char* mustBeArray = "array store target should be an array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -4060,9 +4036,7 @@ void FunctionValidator::visitArrayFill(ArrayFill* curr) {
     curr->size->type, Type(Type::i32), curr, "array.fill size must be an i32");
   const char* mustBeArray =
     "array.fill destination should be an array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -4095,9 +4069,7 @@ void FunctionValidator::visitArrayInit(ArrayInit* curr) {
                                     "array.init_* size must be an i32");
   const char* mustBeArray =
     "array.init_* destination must be an array reference";
-  if (curr->type == Type::unreachable ||
-      !shouldBeTrue(curr->ref->type.isRef(), curr, mustBeArray) ||
-      curr->ref->type.getHeapType().isBottom() ||
+  if (curr->type == Type::unreachable || curr->ref->type.isBottomRef() ||
       !shouldBeTrue(curr->ref->type.isArray(), curr, mustBeArray)) {
     return;
   }
@@ -4307,6 +4279,17 @@ void FunctionValidator::visitStringNew(StringNew* curr) {
       shouldBeTrue(
         !curr->end, curr, "string.from_code_point should not have end");
       return;
+    case StringNewFromCharCode:
+      shouldBeEqualOrFirstIsUnreachable(
+        curr->ref->type,
+        Type(Type::i32),
+        curr,
+        "string.from_char_code char code must be i32");
+      shouldBeTrue(
+        !curr->start, curr, "string.from_char_code should not have start");
+      shouldBeTrue(
+        !curr->end, curr, "string.from_char_code should not have end");
+      return;
   }
   WASM_UNREACHABLE("unexpected op");
 }
@@ -4321,6 +4304,10 @@ void FunctionValidator::visitStringMeasure(StringMeasure* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(curr->ref->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.measure input should be an externref");
 }
 
 void FunctionValidator::visitStringEncode(StringEncode* curr) {
@@ -4358,30 +4345,84 @@ void FunctionValidator::visitStringConcat(StringConcat* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(curr->left->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.concat left should be an externref");
+  shouldBeSubTypeIgnoringShared(curr->right->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.concat right should be an externref");
+  if (curr->left->type.isRef() && curr->right->type.isRef()) {
+    shouldBeEqual(curr->left->type.getHeapType().getShared(),
+                  curr->right->type.getHeapType().getShared(),
+                  curr,
+                  "string.concat operands must have the same shareability");
+  }
 }
 
 void FunctionValidator::visitStringEq(StringEq* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(curr->left->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.eq left should be an externref");
+  shouldBeSubTypeIgnoringShared(curr->right->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.eq right should be an externref");
+  if (curr->left->type.isRef() && curr->right->type.isRef()) {
+    shouldBeEqual(curr->left->type.getHeapType().getShared(),
+                  curr->right->type.getHeapType().getShared(),
+                  curr,
+                  "string.eq operands must have the same shareability");
+  }
 }
 
 void FunctionValidator::visitStringTest(StringTest* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(curr->ref->type,
+                                Type(HeapType::ext, Nullable),
+                                curr,
+                                "string.test input should be an externref");
 }
 
 void FunctionValidator::visitStringWTF16Get(StringWTF16Get* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(
+    curr->ref->type,
+    Type(HeapType::ext, Nullable),
+    curr,
+    "string.wtf16_get input should be an externref");
+  shouldBeSubType(curr->pos->type,
+                  Type(Type::i32),
+                  curr,
+                  "string.wtf16_get pos should be an i32");
 }
 
 void FunctionValidator::visitStringSliceWTF(StringSliceWTF* curr) {
   shouldBeTrue(!getModule() || getModule()->features.hasStrings(),
                curr,
                "string operations require strings [--enable-strings]");
+  shouldBeSubTypeIgnoringShared(
+    curr->ref->type,
+    Type(HeapType::ext, Nullable),
+    curr,
+    "string.slice_wtf input should be an externref");
+  shouldBeSubType(curr->start->type,
+                  Type(Type::i32),
+                  curr,
+                  "string.slice_wtf start should be an i32");
+  shouldBeSubType(curr->end->type,
+                  Type(Type::i32),
+                  curr,
+                  "string.slice_wtf end should be an i32");
 }
 
 void FunctionValidator::visitContNew(ContNew* curr) {
@@ -4393,15 +4434,14 @@ void FunctionValidator::visitContNew(ContNew* curr) {
     return;
   }
 
-  if (!shouldBeTrue(curr->type.isNonNullable(),
+  if (!shouldBeTrue(curr->type.isNonNullableRef(),
                     curr,
                     "cont.new should have a non-nullable reference type")) {
     return;
   }
   shouldBeTrue(curr->type.isExact(), curr, "cont.new should be exact");
 
-  if (!shouldBeTrue(curr->type.isRef() &&
-                      curr->type.getHeapType().isContinuation(),
+  if (!shouldBeTrue(curr->type.getHeapType().isContinuation(),
                     curr,
                     "cont.new must be annotated with a continuation type")) {
     return;
@@ -4443,8 +4483,7 @@ void FunctionValidator::visitContBind(ContBind* curr) {
   }
 
   if (!shouldBeTrue(
-        curr->type.isRef() && curr->type.isNonNullable() &&
-          curr->type.isExact(),
+        curr->type.isNonNullableRef() && curr->type.isExact(),
         curr,
         "the output type must be a non-nullable, exact reference")) {
     return;
@@ -4864,10 +4903,6 @@ void FunctionValidator::visitFunction(Function* curr) {
                    curr->body,
                    "Multivalue function results (multivalue is not enabled)");
     }
-    if (curr->profile == IRProfile::Poppy) {
-      shouldBeTrue(
-        curr->body->is<Block>(), curr->body, "Function body must be a block");
-    }
     // if function has no result, it is ignored
     // if body is unreachable, it might be e.g. a return
     shouldBeSubType(curr->body->type,
@@ -4881,7 +4916,7 @@ void FunctionValidator::visitFunction(Function* curr) {
       for (auto index : info.nonDominatingIndices) {
         auto localType = curr->getLocalType(index);
         for (auto type : localType) {
-          shouldBeTrue(!type.isNonNullable(),
+          shouldBeTrue(!type.isNonNullableRef(),
                        index,
                        "non-nullable local's sets must dominate gets");
         }
@@ -5134,7 +5169,7 @@ void validateGlobals(Module& module, ValidationInfo& info) {
     }
     FunctionValidator(module, &info).validate(curr->init);
     // If GC is enabled (which means globals can refer to other non-imported
-    // globals), check that globals only refer to preceeding globals.
+    // globals), check that globals only refer to preceding globals.
     if (module.features.hasGC() && curr->init) {
       for (auto* get : FindAll<GlobalGet>(curr->init).list) {
         auto* global = module.getGlobalOrNull(get->name);
@@ -5281,13 +5316,13 @@ void validateTables(Module& module, ValidationInfo& info) {
     info.shouldBeTrue(table->initial <= table->max,
                       "table",
                       "size minimum must not be greater than maximum");
-    if (table->type.isNonNullable()) {
+    if (table->type.isNonNullableRef()) {
       info.shouldBeTrue(module.features.hasGC(),
                         "table",
                         "tables must have a nullable type in MVP "
                         "(requires --enable-gc).");
     }
-    if (!table->imported() && table->type.isNonNullable()) {
+    if (!table->imported() && table->type.isNonNullableRef()) {
       info.shouldBeTrue(table->init,
                         "table",
                         "module-defined tables with non-nullable types require "
@@ -5537,9 +5572,9 @@ bool WasmValidator::validate(Module& module, Flags flags) {
   // Print all the data.
   if (!info.valid.load() && !info.quiet) {
     for (auto& func : module.functions) {
-      std::cerr << info.getStream(func.get()).str();
+      std::cerr << info.getStream(func.get()).view();
     }
-    std::cerr << info.getStream(nullptr).str();
+    std::cerr << info.getStream(nullptr).view();
   }
   return info.valid.load();
 }
@@ -5556,8 +5591,8 @@ bool WasmValidator::validate(Function* func, Module& module, Flags flags) {
   FunctionValidator(module, &info).validate(func);
   // print all the data
   if (!info.valid.load() && !info.quiet) {
-    std::cerr << info.getStream(func).str();
-    std::cerr << info.getStream(nullptr).str();
+    std::cerr << info.getStream(func).view();
+    std::cerr << info.getStream(nullptr).view();
   }
   return info.valid.load();
 }

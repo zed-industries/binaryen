@@ -24,6 +24,7 @@
 #include <cassert>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <type_traits>
 
 #include "ir/import-utils.h"
@@ -44,11 +45,6 @@ enum {
   MaxLEB32Bytes = 5,
 };
 
-enum class BackingType {
-  Memory,
-  Array,
-};
-
 template<typename T, typename MiniT> struct LEB {
   static_assert(sizeof(MiniT) == 1, "MiniT must be a byte");
 
@@ -60,10 +56,10 @@ template<typename T, typename MiniT> struct LEB {
   bool hasMore(T temp, MiniT byte) {
     // for signed, we must ensure the last bit has the right sign, as it will
     // zero extend
-    return std::is_signed<T>::value
-             ? (temp != 0 && temp != T(-1)) || (value >= 0 && (byte & 64)) ||
-                 (value < 0 && !(byte & 64))
-             : (temp != 0);
+    return std::is_signed_v<T> ? (temp != 0 && temp != T(-1)) ||
+                                   (value >= 0 && (byte & 64)) ||
+                                   (value < 0 && !(byte & 64))
+                               : (temp != 0);
   }
 
   void write(std::vector<uint8_t>* out) {
@@ -721,6 +717,7 @@ enum ASTNodes {
   StructWait = 0x05,
   WaitqueueNotify = 0x06,
   WaitqueueNew = 0x07,
+  Publish = 0x0f,
 
   I32AtomicLoad = 0x10,
   I64AtomicLoad = 0x11,
@@ -1262,14 +1259,18 @@ enum ASTNodes {
   StringMeasureWTF16 = 0x85,
   StringConcat = 0x88,
   StringEq = 0x89,
-  StringIsUSV = 0x8a,
   StringTest = 0x8b,
+  // Accepted and ignored when reading binaries; never emitted.
   StringAsWTF16 = 0x98,
-  StringViewWTF16GetCodePoint = 0x9a,
-  StringViewWTF16Slice = 0x9c,
+  // Emitted directly on stringref without StringAsWTF16.
+  StringWTF16Get = 0x9a,
+  StringSliceWTF = 0x9c,
   StringCompare = 0xa8,
   StringFromCodePoint = 0xa9,
-  StringHash = 0xaa,
+  // Not in stringref specification. Corresponds to JS string builtin
+  // from_char_code. The stringref proposal is not active, so we don't need to
+  // worry about compatibility.
+  StringFromCharCode = 0xab,
   StringNewWTF16Array = 0xb1,
   StringEncodeWTF16Array = 0xb3,
   StringNewLossyUTF8Array = 0xb4,
@@ -1308,6 +1309,8 @@ enum FeaturePrefix { FeatureUsed = '+', FeatureDisallowed = '-' };
 
 // (local index in IR, tuple index) => binary local index
 using MappedLocals = std::unordered_map<std::pair<Index, Index>, size_t>;
+
+class ModuleStackIR;
 
 // Writes out wasm to the binary format
 
@@ -1383,10 +1386,8 @@ class WasmBinaryWriter {
 public:
   WasmBinaryWriter(Module* input,
                    BufferWithRandomAccess& o,
-                   const PassOptions& options)
-    : wasm(input), o(o), options(options), indexes(*input) {
-    prepare();
-  }
+                   const PassOptions& options);
+  ~WasmBinaryWriter();
 
   // locations in the output binary for the various parts of the module
   struct TableOfContents {
@@ -1465,7 +1466,7 @@ public:
   void initializeDebugInfo();
   void writeSourceMapProlog();
   void writeSourceMapEpilog();
-  void writeDebugLocation(const Function::DebugLocation& loc);
+  void writeDebugLocation(const Function::DebugLocations& loc);
   void writeNoDebugLocation();
   void writeSourceMapLocation(Expression* curr, Function* func);
 
@@ -1486,11 +1487,12 @@ public:
   std::optional<BufferWithRandomAccess> getJSCalledHintsBuffer();
   std::optional<BufferWithRandomAccess> getIdempotentHintsBuffer();
   std::optional<BufferWithRandomAccess> getToolchainInlineHintsBuffer();
+  std::optional<BufferWithRandomAccess> getNoReturnHintsBuffer();
 
   // helpers
   void writeInlineString(std::string_view name);
-  void writeInlineBuffer(const char* data, size_t size);
-  void writeData(const char* data, size_t size);
+  void writeInlineBuffer(std::span<const char> data);
+  void writeData(std::span<const char> data);
 
   struct Buffer {
     const char* data;
@@ -1501,12 +1503,16 @@ public:
   };
 
   Module* getModule() { return wasm; }
+  bool isLocalUsed(Function* func, Index local) const;
+  bool getDebugInfo() const { return debugInfo; }
 
   void writeType(Type type);
 
   // Writes an arbitrary heap type, which may be indexed or one of the
-  // basic types like funcref.
-  void writeHeapType(HeapType type, Exactness exact);
+  // basic types like funcref. When generalize is true, types not supported by
+  // the enabled features are generalized to their top types (e.g. noextern to
+  // extern without GC).
+  void writeHeapType(HeapType type, Exactness exact, bool generalize = true);
   // Writes an indexed heap type. Note that this is encoded differently than a
   // general heap type because it does not allow negative values for basic heap
   // types.
@@ -1542,14 +1548,15 @@ private:
   // Storage of source map locations until the section is placed at its final
   // location (shrinking LEBs may cause changes there).
   //
-  // A null DebugLocation* indicates we have no debug information for that
+  // A null DebugLocations* indicates we have no debug information for that
   // location.
-  std::vector<std::pair<size_t, const Function::DebugLocation*>>
-    sourceMapLocations;
+  SourceMapLocations sourceMapLocations;
   size_t sourceMapLocationsSizeAtSectionStart;
-  Function::DebugLocation lastDebugLocation;
+  std::vector<size_t> functionEndOffsets;
+  Function::DebugLocations lastDebugLocation;
 
   std::unique_ptr<ImportInfo> importInfo;
+  std::unique_ptr<ModuleStackIR> moduleStackIR;
 
   // General debugging info: track locations as we write.
   BinaryLocations binaryLocations;
@@ -1565,10 +1572,23 @@ private:
   // info here, and then use it when writing the names.
   std::unordered_map<Name, MappedLocals> funcMappedLocals;
 
+  // The explicitly named labels of each function, as (label index, name),
+  // gathered while writing the code section and used to write the name
+  // section afterwards.
+  std::unordered_map<Name, std::vector<std::pair<Index, Name>>> funcLabelNames;
+
   // Indexes in the string literal section of each StringConst in the wasm.
   std::unordered_map<Name, Index> stringIndexes;
 
   void prepare();
+
+  // Internal helper for recording the label names of a function once its code
+  // has been written, so that they can be emitted in the name section later.
+  // `labelNames` holds (label index, name) pairs for the function's explicitly
+  // named labels, as gathered by the function writer; its contents are moved
+  // into `funcLabelNames`, and nothing is recorded if it is empty.
+  void noteLabelNames(Function* func,
+                      std::vector<std::pair<Index, Name>>& labelNames);
 
   // Internal helper for emitting a code annotation section for a hint that is
   // expression offset based. Receives the name of the section and two
@@ -1714,16 +1734,19 @@ public:
   void readFunctionSignatures();
   HeapType getTypeByIndex(Index index);
   HeapType getTypeByFunctionIndex(Index index);
-  Signature getSignatureByTypeIndex(Index index);
+  HeapType getSignatureTypeByIndex(Index index);
   Signature getSignatureByFunctionIndex(Index index);
-
-  Name getNextLabel();
 
   // We read the names section first so we know in advance what names various
   // elements should have. Store the information for use when building
   // expressions.
   std::unordered_map<Index, Name> functionNames;
   std::unordered_map<Index, std::unordered_map<Index, Name>> localNames;
+  // Label names, indexed by function index and then by the index of the label
+  // in the function. Labels are indexed in the order the instructions that
+  // introduce them appear in the function body, including the ones that have
+  // no name in the name section.
+  std::unordered_map<Index, std::unordered_map<Index, Name>> labelNames;
   std::unordered_map<Index, Name> typeNames;
   std::unordered_map<Index, std::unordered_map<Index, Name>> fieldNames;
   std::unordered_map<Index, Name> tableNames;
@@ -1739,6 +1762,11 @@ public:
     usedGlobalNames, usedTagNames;
 
   Function* currFunction = nullptr;
+  // The label names of the function we are currently reading, if it has any,
+  // and the index of the next label in it.
+  const std::unordered_map<Index, Name>* currLabelNames = nullptr;
+  Index nextLabelIndex = 0;
+
   // before we see a function (like global init expressions), there is no end of
   // function to check
   Index endOfFunction = -1;
@@ -1749,6 +1777,10 @@ public:
   void readFunctions();
   void readVars();
   void setLocalNames(Function& func, Index i);
+  void setLabelNames(Index i);
+  // Returns the name the name section gives to the next label of the current
+  // function, or a null name if it has none, and advances the label index.
+  Name getNextLabelName();
 
   Result<> readInst();
 
@@ -1803,12 +1835,13 @@ public:
   void readJSCalledHints(size_t payloadLen);
   void readIdempotentHints(size_t payloadLen);
   void readToolchainInlineHints(size_t payloadLen);
+  void readNoReturnHints(size_t payloadLen);
 
-  std::tuple<Address, Address, Index, MemoryOrder, BackingType>
+  std::tuple<Address, Address, Index, MemoryOrder, std::optional<HeapType>>
   readMemoryAccess(bool isAtomic, bool isRMW);
   std::tuple<Name, Address, Address, MemoryOrder> getAtomicMemarg();
   std::tuple<Name, Address, Address, MemoryOrder> getRMWMemarg();
-  std::tuple<Name, Address, Address, BackingType> getMemarg();
+  std::tuple<Name, Address, Address, std::optional<HeapType>> getMemarg();
   MemoryOrder getMemoryOrder(bool isRMW = false);
 
   [[noreturn]] void throwError(std::string text) {

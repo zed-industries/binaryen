@@ -8,38 +8,49 @@ endif()
 set(unittest_SOURCES
   abstract.cpp
   arena.cpp
+  bits.cpp
   cast-check.cpp
   cfg.cpp
   constraint.cpp
+  cost.cpp
   dataflow.cpp
   delta_debugging.cpp
   dfa_minimization.cpp
   disjoint_sets.cpp
-  graph.cpp
-  int128.cpp
-  leaves.cpp
+  effects.cpp
   glbs.cpp
+  graph.cpp
   inplace_vector.cpp
+  int128.cpp
   interpreter.cpp
   intervals.cpp
   istring.cpp
+  js-embedded-module.cpp
   json.cpp
   lattices.cpp
+  leaves.cpp
   local-graph.cpp
+  match.cpp
+  module-utils.cpp
+  name-section.cpp
   possible-contents.cpp
   principal-type.cpp
   printing.cpp
   public-type-validator.cpp
   scc.cpp
+  sizes.cpp
+  source-map.cpp
+  span.cpp
   stringify.cpp
   subtype-exprs.cpp
   suffix_tree.cpp
   topological-sort.cpp
   type-builder.cpp
   type-updating.cpp
-  wat-lexer.cpp
+  unique_deferring_queue.cpp
   validator.cpp
-  source-map.cpp
+  wat-lexer.cpp
+  wto.cpp
 )
 
 if(BUILD_LLVM_DWARF)

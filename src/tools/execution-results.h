@@ -281,7 +281,7 @@ public:
     };
     // Use a null instance because this is a host function.
     return Literal(std::make_shared<FuncData>(import->name, nullptr, f),
-                   import->type);
+                   import->type.with(Exact));
   }
 
   void throwJSException() {
@@ -657,8 +657,6 @@ struct ExecutionResults {
     }
     return true;
   }
-
-  bool operator!=(ExecutionResults& other) { return !((*this) == other); }
 
   FunctionResult run(Function* func, Module& wasm, ModuleRunner& instance) {
     // Clear the continuation state after each run of an export.

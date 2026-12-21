@@ -19,6 +19,7 @@
 //
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <type_traits>
 
@@ -29,7 +30,6 @@
 #include <ir/cost.h>
 #include <ir/drop.h>
 #include <ir/effects.h>
-#include <ir/eh-utils.h>
 #include <ir/find_all.h>
 #include <ir/gc-type-utils.h>
 #include <ir/iteration.h>
@@ -40,7 +40,6 @@
 #include <ir/match.h>
 #include <ir/ordering.h>
 #include <ir/properties.h>
-#include <ir/type-updating.h>
 #include <ir/utils.h>
 #include <pass.h>
 #include <support/stdckdint.h>
@@ -49,6 +48,7 @@
 
 #include "call-utils.h"
 #include "support/utilities.h"
+#include "wasm-type.h"
 
 // TODO: Use the new sign-extension opcodes where appropriate. This needs to be
 // conditionalized on the availability of atomics.
@@ -83,7 +83,7 @@ struct LocalInfo {
   static const Index kUnknown = Index(-1);
 
   Index maxBits = -1;
-  Index signExtBits = 0;
+  Index signExtKeptBits = 0;
 };
 
 struct LocalScanner : PostWalker<LocalScanner> {
@@ -101,9 +101,10 @@ struct LocalScanner : PostWalker<LocalScanner> {
       auto& info = localInfo[i];
       if (func->isParam(i)) {
         info.maxBits = getBitsForType(func->getLocalType(i)); // worst-case
-        info.signExtBits = LocalInfo::kUnknown; // we will never know anything
+        // We will never know anything.
+        info.signExtKeptBits = LocalInfo::kUnknown;
       } else {
-        info.maxBits = info.signExtBits = 0; // we are open to learning
+        info.maxBits = info.signExtKeptBits = 0; // we are open to learning
       }
     }
     // walk
@@ -111,8 +112,8 @@ struct LocalScanner : PostWalker<LocalScanner> {
     // finalize
     for (Index i = 0; i < func->getNumLocals(); i++) {
       auto& info = localInfo[i];
-      if (info.signExtBits == LocalInfo::kUnknown) {
-        info.signExtBits = 0;
+      if (info.signExtKeptBits == LocalInfo::kUnknown) {
+        info.signExtKeptBits = 0;
       }
     }
   }
@@ -130,27 +131,19 @@ struct LocalScanner : PostWalker<LocalScanner> {
     auto* value =
       Properties::getFallthrough(curr->value, passOptions, *getModule());
     auto& info = localInfo[curr->index];
-    info.maxBits = std::max(info.maxBits, Bits::getMaxBits(value, this));
+    info.maxBits = std::max(info.maxBits, Bits::getMaxBits(value));
     info.maxBits = std::min(info.maxBits, getBitsForType(type));
-    auto signExtBits = LocalInfo::kUnknown;
-    if (Properties::getSignExtValue(value)) {
-      signExtBits = Properties::getSignExtBits(value);
-    } else if (auto* load = value->dynCast<Load>()) {
-      if (LoadUtils::isSignRelevant(load) && load->signed_) {
-        signExtBits = load->bytes * 8;
-      }
+    auto keptBits = Bits::getSignExtKeptBits(value);
+    if (keptBits == 0) {
+      keptBits = LocalInfo::kUnknown;
     }
-    if (info.signExtBits == 0) {
-      info.signExtBits = signExtBits; // first info we see
-    } else if (info.signExtBits != signExtBits) {
+    if (info.signExtKeptBits == 0) {
+      info.signExtKeptBits = keptBits; // first info we see
+    } else if (info.signExtKeptBits != keptBits) {
       // contradictory information, give up
-      info.signExtBits = LocalInfo::kUnknown;
+      info.signExtKeptBits = LocalInfo::kUnknown;
     }
   }
-
-  // define this for the templated getMaxBits method. we know nothing here yet
-  // about locals, so return the maxes
-  Index getMaxBitsForLocal(LocalGet* get) { return getBitsForType(get->type); }
 };
 
 namespace {
@@ -219,7 +212,8 @@ template<class Opt> struct Match::Internal::MatchSelf<PureMatcherKind<Opt>> {
 
 // Main pass class
 struct OptimizeInstructions
-  : public WalkerPass<PostWalker<OptimizeInstructions>> {
+  : public WalkerPass<PostWalker<OptimizeInstructions>>,
+    public Bits::LocalInfoProvider {
   bool isFunctionParallel() override { return true; }
 
   std::unique_ptr<Pass> create() override {
@@ -267,10 +261,6 @@ struct OptimizeInstructions
       FinalOptimizer optimizer(getPassOptions());
       optimizer.walkFunction(func);
     }
-
-    // Some patterns create blocks that can interfere 'catch' and 'pop', nesting
-    // the 'pop' into a block making it invalid.
-    EHUtils::handleBlockNestedPops(func, *getModule());
   }
 
   // Set to true when one of the visitors makes a change (either replacing the
@@ -338,7 +328,7 @@ struct OptimizeInstructions
     // We should never be called with a constant.
     assert(!curr->is<Const>());
 
-    if (!curr->type.isInteger() || Bits::getMaxBits(curr, this) != 0) {
+    if (!curr->type.isInteger() || bits.getMaxBits(curr) != 0) {
       return nullptr;
     }
 
@@ -540,41 +530,16 @@ struct OptimizeInstructions
       }
       {
         if (getModule()->features.hasSignExt()) {
-          Const *c1, *c2;
-          Expression* x;
           // i64(x) << 56 >> 56   ==>   i64.extend8_s(x)
           // i64(x) << 48 >> 48   ==>   i64.extend16_s(x)
           // i64(x) << 32 >> 32   ==>   i64.extend32_s(x)
-          if (matches(curr,
-                      binary(ShrSInt64,
-                             binary(ShlInt64, any(&x), i64(&c1)),
-                             i64(&c2))) &&
-              Bits::getEffectiveShifts(c1) == Bits::getEffectiveShifts(c2)) {
-            switch (64 - Bits::getEffectiveShifts(c1)) {
-              case 8:
-                return replaceCurrent(builder.makeUnary(ExtendS8Int64, x));
-              case 16:
-                return replaceCurrent(builder.makeUnary(ExtendS16Int64, x));
-              case 32:
-                return replaceCurrent(builder.makeUnary(ExtendS32Int64, x));
-              default:
-                break;
-            }
-          }
           // i32(x) << 24 >> 24   ==>   i32.extend8_s(x)
           // i32(x) << 16 >> 16   ==>   i32.extend16_s(x)
-          if (matches(curr,
-                      binary(ShrSInt32,
-                             binary(ShlInt32, any(&x), i32(&c1)),
-                             i32(&c2))) &&
-              Bits::getEffectiveShifts(c1) == Bits::getEffectiveShifts(c2)) {
-            switch (32 - Bits::getEffectiveShifts(c1)) {
-              case 8:
-                return replaceCurrent(builder.makeUnary(ExtendS8Int32, x));
-              case 16:
-                return replaceCurrent(builder.makeUnary(ExtendS16Int32, x));
-              default:
-                break;
+          if (auto* x = Bits::getSignExtValue(curr)) {
+            auto keptBits = Bits::getSignExtKeptBits(curr);
+            if (keptBits == 8 || keptBits == 16 || keptBits == 32) {
+              return replaceCurrent(
+                Bits::makeSignExt(x, keptBits / 8, *getModule()));
             }
           }
         }
@@ -600,41 +565,51 @@ struct OptimizeInstructions
         }
       }
     }
-    if (auto* ext = Properties::getAlmostSignExt(curr)) {
+    if (auto* ext = Bits::getAlmostSignExt(curr)) {
       Index extraLeftShifts;
-      auto bits = Properties::getAlmostSignExtBits(curr, extraLeftShifts);
-      if (extraLeftShifts == 0) {
-        if (auto* load = getFallthrough(ext)->dynCast<Load>()) {
-          // pattern match a load of 8 bits and a sign extend using a shl of
-          // 24 then shr_s of 24 as well, etc.
-          if (LoadUtils::canBeSigned(load) &&
-              ((load->bytes == 1 && bits == 8) ||
-               (load->bytes == 2 && bits == 16))) {
-            // if the value falls through, we can't alter the load, as it
-            // might be captured in a tee
-            if (load->signed_ == true || load == ext) {
-              load->signed_ = true;
-              return replaceCurrent(ext);
-            }
-          }
-        }
+      auto keptBits = Bits::getAlmostSignExtKeptBits(curr, extraLeftShifts);
+      if (extraLeftShifts == 0 && trySignExtLoad(ext, keptBits)) {
+        return replaceCurrent(ext);
       }
       // We can in some cases remove part of a sign extend, that is,
       //   (x << A) >> B   =>   x << (A - B)
       // If the sign-extend input cannot have a sign bit, we don't need it.
-      if (Bits::getMaxBits(ext, this) + extraLeftShifts < bits) {
+      if (bits.getMaxBits(ext) + extraLeftShifts < keptBits) {
         return replaceCurrent(removeAlmostSignExt(curr));
       }
-      // We also don't need it if it already has an identical-sized sign
-      // extend applied to it. That is, if it is already a sign-extended
-      // value, then another sign extend will do nothing. We do need to be
-      // careful of the extra shifts, though.
-      if (isSignExted(ext, bits) && extraLeftShifts == 0) {
+      // A wider (or equal) outer shift sign-extension is redundant around a
+      // narrower inner sign-extension: if |ext| is already sign-extended with
+      // at most |keptBits - extraLeftShifts| kept bits, shifting it left by
+      // |extraLeftShifts| and sign-extending from |keptBits| bits only
+      // re-extends bits that are already copies of the sign bit, so we can
+      // remove the outer sign-extension (leaving any |extraLeftShifts|).
+      if (hasSignExtKeptBits(ext, keptBits - extraLeftShifts)) {
         return replaceCurrent(removeAlmostSignExt(curr));
       }
-    } else if (curr->op == EqInt32 || curr->op == NeInt32) {
+      // Conversely, when the inner sign-extension is wider than the outer shift
+      // sign-extension, we can strip the redundant inner sign-extension.
+      if (auto* innerExt = Bits::getSignExtValue(ext)) {
+        assert(Bits::getSignExtKeptBits(ext) > keptBits - extraLeftShifts);
+        curr->left->cast<Binary>()->left = innerExt;
+        return replaceCurrent(curr);
+      }
+      // Sign-extending the low 32 bits of a zero-extended i32 is a signed
+      // i32 extension (plus any remaining left shifts).
+      if (auto* unary = ext->dynCast<Unary>();
+          unary && unary->op == ExtendUInt32 &&
+          keptBits - extraLeftShifts == 32) {
+        unary->op = ExtendSInt32;
+        return replaceCurrent(removeAlmostSignExt(curr));
+      }
+    } else if (curr->op == EqInt32 || curr->op == NeInt32 ||
+               curr->op == EqInt64 || curr->op == NeInt64) {
       if (auto* c = curr->right->dynCast<Const>()) {
-        if (auto* ext = Properties::getSignExtValue(curr->left)) {
+        if (auto* ext = Bits::getSignExtValue(curr->left)) {
+          // TODO: Reexamine whether replacing unary sign-extend instructions
+          // (as opposed to shift pairs) with zero-extend masks here is
+          // worthwhile, since an `and` with a constant is larger than a unary
+          // extend.
+          //
           // We are comparing a sign extend to a constant, which means we can
           // use a cheaper zero-extend in some cases. That is,
           //  (x << S) >> S ==/!= C    =>    x & T ==/!= C
@@ -647,11 +622,11 @@ struct OptimizeInstructions
           // sign-extended, that is, its effective sign bit is spread to all
           // the upper bits, which means that the relevant bits on the left
           // side are either all 0, or all 1.
-          auto bits = Properties::getSignExtBits(curr->left);
-          uint32_t right = c->value.geti32();
-          uint32_t numRelevantBits = 32 - bits + 1;
-          uint32_t setRelevantBits =
-            Bits::popCount(right >> uint32_t(bits - 1));
+          auto bits = Bits::getSignExtKeptBits(curr->left);
+          uint64_t right = c->value.getUnsigned();
+          Index totalBits = c->type.getByteSize() * 8;
+          Index numRelevantBits = totalBits - bits + 1;
+          Index setRelevantBits = std::popcount(right >> (bits - 1));
           // If all the relevant bits on C are zero
           // then we can mask off the high bits instead of sign-extending x.
           // This is valid because if x is negative, then the comparison was
@@ -669,24 +644,31 @@ struct OptimizeInstructions
             // identical, then the upper bits don't matter, so masking them
             // off both sides is fine.
             curr->left = makeZeroExt(ext, bits);
-            c->value = c->value.and_(Literal(Bits::lowBitMask(bits)));
+            c->value = c->value.and_(
+              Literal::makeFromInt64(Bits::lowBitMask64(bits), c->type));
             return replaceCurrent(curr);
           } else {
             // Otherwise, C's relevant bits are mixed, and then the two sides
             // can never be equal, as the left side's bits cannot be mixed.
             Builder builder(*getModule());
             // The result is either always true, or always false.
-            c->value = Literal::makeFromInt32(curr->op == NeInt32, c->type);
+            c->value = Literal::makeFromInt32(
+              curr->op == NeInt32 || curr->op == NeInt64, Type::i32);
+            c->type = Type::i32;
             return replaceCurrent(
               builder.makeSequence(builder.makeDrop(ext), c));
           }
         }
-      } else if (auto* left = Properties::getSignExtValue(curr->left)) {
-        if (auto* right = Properties::getSignExtValue(curr->right)) {
-          auto bits = Properties::getSignExtBits(curr->left);
-          if (Properties::getSignExtBits(curr->right) == bits) {
+      } else if (auto* left = Bits::getSignExtValue(curr->left)) {
+        if (auto* right = Bits::getSignExtValue(curr->right)) {
+          auto bits = Bits::getSignExtKeptBits(curr->left);
+          if (Bits::getSignExtKeptBits(curr->right) == bits) {
             // we are comparing two sign-exts with the same bits, so we may as
             // well replace both with cheaper zexts
+            // TODO: Reexamine whether replacing unary sign-extend instructions
+            // (as opposed to shift pairs) with zero-extend masks here is
+            // worthwhile, since an `and` with a constant is larger than a unary
+            // extend.
             curr->left = makeZeroExt(left, bits);
             curr->right = makeZeroExt(right, bits);
             return replaceCurrent(curr);
@@ -694,7 +676,7 @@ struct OptimizeInstructions
         } else if (auto* load = curr->right->dynCast<Load>()) {
           // we are comparing a load to a sign-ext, we may be able to switch
           // to zext
-          auto leftBits = Properties::getSignExtBits(curr->left);
+          auto leftBits = Bits::getSignExtKeptBits(curr->left);
           if (load->signed_ && leftBits == load->bytes * 8) {
             load->signed_ = false;
             curr->left = makeZeroExt(left, leftBits);
@@ -702,10 +684,10 @@ struct OptimizeInstructions
           }
         }
       } else if (auto* load = curr->left->dynCast<Load>()) {
-        if (auto* right = Properties::getSignExtValue(curr->right)) {
+        if (auto* right = Bits::getSignExtValue(curr->right)) {
           // we are comparing a load to a sign-ext, we may be able to switch
           // to zext
-          auto rightBits = Properties::getSignExtBits(curr->right);
+          auto rightBits = Bits::getSignExtKeptBits(curr->right);
           if (load->signed_ && rightBits == load->bytes * 8) {
             load->signed_ = false;
             curr->right = makeZeroExt(right, rightBits);
@@ -741,24 +723,22 @@ struct OptimizeInstructions
     }
     // a bunch of operations on a constant right side can be simplified
     if (auto* right = curr->right->dynCast<Const>()) {
-      if (curr->op == AndInt32) {
-        auto mask = right->value.geti32();
-        // and with -1 does nothing (common in asm.js output)
-        if (mask == -1) {
-          return replaceCurrent(curr->left);
-        }
-        // small loads do not need to be masked, the load itself masks
-        if (auto* load = curr->left->dynCast<Load>()) {
-          if ((load->bytes == 1 && mask == 0xff) ||
-              (load->bytes == 2 && mask == 0xffff)) {
+      using namespace Abstract;
+      using namespace Match;
+      Expression* left;
+      int64_t mask;
+      if (matches(curr, binary(And, any(&left), ival(&mask)))) {
+        // Small loads do not need to be masked, the load itself masks.
+        if (auto* load = left->dynCast<Load>()) {
+          if (mask == Bits::lowBitMask64(load->bytes * 8)) {
             load->signed_ = false;
-            return replaceCurrent(curr->left);
+            return replaceCurrent(left);
           }
-        } else if (auto maskedBits = Bits::getMaskedBits(mask)) {
-          if (Bits::getMaxBits(curr->left, this) <= maskedBits) {
-            // a mask of lower bits is not needed if we are already smaller
-            return replaceCurrent(curr->left);
-          }
+        }
+        auto lowMask = Bits::lowBitMask64(bits.getMaxBits(left));
+        if ((mask & lowMask) == lowMask) {
+          // A mask of more bits than can be present is not needed.
+          return replaceCurrent(left);
         }
       }
       // some math operations have trivial results
@@ -776,7 +756,7 @@ struct OptimizeInstructions
         // faster on VMs. Also this opens more possibilities for further
         // simplifications afterwards.
         if (c >= 0 && (op = makeUnsignedBinaryOp(curr->op)) != InvalidBinary &&
-            Bits::getMaxBits(curr->left, this) <= 31) {
+            bits.getMaxBits(curr->left) <= 31) {
           curr->op = op;
         }
         if (c < 0 && c > std::numeric_limits<int32_t>::min() &&
@@ -788,7 +768,7 @@ struct OptimizeInstructions
           curr->op = c == -1 ? EqInt32 : GeUInt32;
           return replaceCurrent(curr);
         }
-        if (Bits::isPowerOf2((uint32_t)c)) {
+        if (std::has_single_bit((uint32_t)c)) {
           switch (curr->op) {
             case MulInt32:
               return replaceCurrent(optimizePowerOf2Mul(curr, (uint32_t)c));
@@ -806,7 +786,7 @@ struct OptimizeInstructions
         int64_t c = right->value.geti64();
         // See description above for Type::i32
         if (c >= 0 && (op = makeUnsignedBinaryOp(curr->op)) != InvalidBinary &&
-            Bits::getMaxBits(curr->left, this) <= 63) {
+            bits.getMaxBits(curr->left) <= 63) {
           curr->op = op;
         }
         if (getPassOptions().shrinkLevel == 0 && c < 0 &&
@@ -822,7 +802,7 @@ struct OptimizeInstructions
           return replaceCurrent(
             Builder(*getModule()).makeUnary(ExtendUInt32, curr));
         }
-        if (Bits::isPowerOf2((uint64_t)c)) {
+        if (std::has_single_bit((uint64_t)c)) {
           switch (curr->op) {
             case MulInt64:
               return replaceCurrent(optimizePowerOf2Mul(curr, (uint64_t)c));
@@ -854,6 +834,36 @@ struct OptimizeInstructions
         return replaceCurrent(ret);
       }
     }
+
+    // GC patterns, which we run before conditionalizing (as turning an Or into
+    // a conditional If can prevent these GC opts from running later).
+    {
+      // Testing for null, then testing a type, can be folded into a single
+      // test (see similar code in optimizeTernary):
+      //
+      //   is_null(x) | ref.test_(ref [null] $T)(x) =>
+      //     ref.test_(ref null $T)(x)
+      //
+      // And the same with the is_null and ref.test flipped (order does not
+      // matter).
+      //
+      using namespace Abstract;
+      using namespace Match;
+      Expression *x, *y;
+      RefTest* test;
+      if (matches(curr,
+                  binary(Or, refIsNull(any(&x)), refTest(&test, any(&y)))) ||
+          matches(curr,
+                  binary(Or, refTest(&test, any(&x)), refIsNull(any(&y))))) {
+        if (areConsecutiveInputsEqualAndFoldable(x, y)) {
+          test->ref = x;
+          test->castType = test->castType.with(Nullable);
+          replaceCurrent(test);
+          return;
+        }
+      }
+    }
+
     if (curr->op == AndInt32 || curr->op == OrInt32) {
       if (curr->op == AndInt32) {
         if (auto* ret = combineAnd(curr)) {
@@ -891,8 +901,9 @@ struct OptimizeInstructions
     if (auto* ret = replaceZeroBitsWithZero(curr)) {
       return replaceCurrent(ret);
     }
-    // finally, try more expensive operations on the curr in
-    // the case that they have no side effects
+
+    // Finally, try more expensive operations on the curr in the case that they
+    // have no side effects.
     if (!effects(curr->left).hasSideEffects()) {
       if (ExpressionAnalyzer::equal(curr->left, curr->right)) {
         if (auto* ret = optimizeBinaryWithEqualEffectlessChildren(curr)) {
@@ -941,7 +952,7 @@ struct OptimizeInstructions
         Binary* inner;
         if (matches(curr, unary(EqZ, binary(&inner, RemS, any(), ival(&c)))) &&
             (c->value.isSignedMin() ||
-             Bits::isPowerOf2(c->value.abs().getInteger()))) {
+             std::has_single_bit(c->value.abs().getUnsigned()))) {
           inner->op = Abstract::getBinary(c->type, And);
           if (c->value.isSignedMin()) {
             c->value = Literal::makeSignedMax(c->type);
@@ -968,7 +979,7 @@ struct OptimizeInstructions
         Unary* inner;
         Expression* x;
         if (matches(curr, unary(EqZInt32, unary(&inner, WrapInt64, any(&x)))) &&
-            Bits::getMaxBits(x, this) <= 32) {
+            bits.getMaxBits(x) <= 32) {
           inner->op = EqZInt64;
           return replaceCurrent(inner);
         }
@@ -999,7 +1010,7 @@ struct OptimizeInstructions
         UnaryOp unaryOp;
         if (matches(curr, unary(&unaryOp, unary(WrapInt64, any(&x))))) {
           if (unaryOp == ExtendSInt32 || unaryOp == ExtendUInt32) {
-            auto maxBits = Bits::getMaxBits(x, this);
+            auto maxBits = bits.getMaxBits(x);
             if ((unaryOp == ExtendSInt32 && maxBits <= 31) ||
                 (unaryOp == ExtendUInt32 && maxBits <= 32)) {
               return replaceCurrent(x);
@@ -1059,19 +1070,39 @@ struct OptimizeInstructions
       }
     }
 
-    // Simple sign extends can be removed if the value is already sign-extended.
-    auto signExtBits = getSignExtBits(curr->value);
-    if (signExtBits > 0) {
-      // Note that we can handle the case of |curr| having a larger sign-extend:
-      // if we have an 8-bit value in 32-bit, then there are 24 sign bits, and
-      // doing a sign-extend to 16 will only affect 16 of those 24, and the
-      // effect is to leave them as they are.
-      if ((curr->op == ExtendS8Int32 && signExtBits <= 8) ||
-          (curr->op == ExtendS16Int32 && signExtBits <= 16) ||
-          (curr->op == ExtendS8Int64 && signExtBits <= 8) ||
-          (curr->op == ExtendS16Int64 && signExtBits <= 16) ||
-          (curr->op == ExtendS32Int64 && signExtBits <= 32)) {
-        return replaceCurrent(curr->value);
+    if (auto* ext = Bits::getSignExtValue(curr)) {
+      using namespace Match;
+      auto currBits = Bits::getSignExtKeptBits(curr);
+      if (trySignExtLoad(ext, currBits)) {
+        return replaceCurrent(ext);
+      }
+      // If the sign-extend input cannot have a sign bit, we don't need it.
+      if (bits.getMaxBits(ext) < currBits) {
+        return replaceCurrent(ext);
+      }
+      // Simple sign extends can also be removed if the input is already
+      // sign-extended. Note that we can handle the case of |curr| having a
+      // larger sign-extend: if we have an 8-bit value in 32-bit, then there
+      // are 24 sign bits, and doing a sign-extend to 16 will only affect 16
+      // of those 24, and the effect is to leave them as they are.
+      if (hasSignExtKeptBits(ext, currBits)) {
+        return replaceCurrent(ext);
+      }
+      // A narrower unary sign-extension can strip a wider inner one. Since
+      // hasSignExtKeptBits(ext, currBits) was false above, any inner
+      // sign-extension is strictly wider than |currBits|.
+      if (auto* innerExt = Bits::getSignExtValue(ext)) {
+        assert(Bits::getSignExtKeptBits(ext) > currBits);
+        curr->value = innerExt;
+        return replaceCurrent(curr);
+      }
+      // Sign-extending the low 32 bits of a zero-extended i32 is a signed i32
+      // extension.
+      Unary* inner;
+      if (matches(curr,
+                  unary(ExtendS32Int64, unary(&inner, ExtendUInt32, any())))) {
+        inner->op = ExtendSInt32;
+        return replaceCurrent(inner);
       }
     }
 
@@ -1109,10 +1140,13 @@ struct OptimizeInstructions
         }
       }
       // eqz of a sign extension can be of zero-extension
-      if (auto* ext = Properties::getSignExtValue(curr->value)) {
+      if (auto* ext = Bits::getSignExtValue(curr->value)) {
         // we are comparing a sign extend to a constant, which means we can
         // use a cheaper zext
-        auto bits = Properties::getSignExtBits(curr->value);
+        // TODO: Reexamine whether replacing unary sign-extend instructions (as
+        // opposed to shift pairs) with zero-extend masks here is worthwhile,
+        // since an `and` with a constant is larger than a unary extend.
+        auto bits = Bits::getSignExtKeptBits(curr->value);
         curr->value = makeZeroExt(ext, bits);
         return replaceCurrent(curr);
       }
@@ -1125,10 +1159,13 @@ struct OptimizeInstructions
           return replaceCurrent(curr);
         }
       }
-      // abs(x * x)   ==>   x * x
-      // abs(x / x)   ==>   x / x
       if (auto* binary = curr->value->dynCast<Binary>()) {
-        if ((binary->op == Abstract::getBinary(binary->type, Abstract::Mul) ||
+        // abs(x * x)   ==>   x * x
+        // abs(x / x)   ==>   x / x
+        // only for fast math, as the result may be a NaN with the sign bit set,
+        // which abs would clear.
+        if (fastMath &&
+            (binary->op == Abstract::getBinary(binary->type, Abstract::Mul) ||
              binary->op == Abstract::getBinary(binary->type, Abstract::DivS)) &&
             areConsecutiveInputsEqual(binary->left, binary->right)) {
           return replaceCurrent(binary);
@@ -1231,7 +1268,7 @@ struct OptimizeInstructions
     // in some cases, by removing or moving the ref.as_non_null operation.
     if (auto* as = curr->value->dynCast<RefAs>()) {
       if (as->op == RefAsNonNull &&
-          getFunction()->getLocalType(curr->index).isNullable()) {
+          getFunction()->getLocalType(curr->index).isNullableRef()) {
         //   (local.tee (ref.as_non_null ..))
         // =>
         //   (ref.as_non_null (local.tee ..))
@@ -1321,11 +1358,11 @@ struct OptimizeInstructions
             }
           }
         }
-      } else if (auto* ext = Properties::getSignExtValue(binary)) {
+      } else if (auto* ext = Bits::getSignExtValue(binary)) {
         // if sign extending the exact bit size we store, we can skip the
         // extension if extending something bigger, then we just alter bits we
         // don't save anyhow
-        if (Properties::getSignExtBits(binary) >= Index(bytes) * 8) {
+        if (Bits::getSignExtKeptBits(binary) >= Index(bytes) * 8) {
           value = ext;
         }
       }
@@ -1383,8 +1420,6 @@ struct OptimizeInstructions
       return;
     }
 
-    auto features = getModule()->features;
-
     // It is possible the target is not a function reference, but we can infer
     // the fallthrough value there. It takes more work to optimize this case,
     // but it is pretty important to allow a call_ref to become a fast direct
@@ -1414,32 +1449,14 @@ struct OptimizeInstructions
 
       // In the presence of operands, we must execute the code in curr->target
       // after the last operand and before the call happens. Interpose at the
-      // last operand:
-      //
-      // (call ref.func-from-curr->target)
-      //  (operand1)
-      //  (..)
-      //  (operandN-1)
-      //  (block
-      //   (local.set $temp (operandN))
-      //   (drop curr->target)
-      //   (local.get $temp)
-      //  )
-      // )
+      // last operand using getResultOfFirst so we avoid a scratch local when
+      // reordering is safe.
       auto* lastOperand = curr->operands.back();
-      auto lastOperandType = lastOperand->type;
-      if (lastOperandType == Type::unreachable) {
+      if (lastOperand->type == Type::unreachable) {
         // The call_ref is not reached; leave this for DCE.
         return;
       }
-      Index tempLocal = builder.addVar(
-        getFunction(),
-        TypeUpdating::getValidLocalType(lastOperandType, features));
-      auto* set = builder.makeLocalSet(tempLocal, lastOperand);
-      auto* drop = builder.makeDrop(curr->target);
-      auto* get = TypeUpdating::fixLocalGet(
-        builder.makeLocalGet(tempLocal, lastOperandType), *getModule());
-      curr->operands.back() = builder.makeBlock({set, drop, get});
+      curr->operands.back() = getResultOfFirst(lastOperand, curr->target);
       replaceCurrent(builder.makeCall(
         ref->func, curr->operands, curr->type, curr->isReturn));
       return;
@@ -1459,6 +1476,65 @@ struct OptimizeInstructions
           *getModule())) {
       replaceCurrent(calls);
     }
+  }
+
+  void visitResume(Resume* curr) {
+    skipNonNullCast(curr->cont, curr);
+    if (trapOnNull(curr, curr->cont)) {
+      return;
+    }
+    if (curr->type == Type::unreachable) {
+      return;
+    }
+
+    // If this resume operates on a freshly-created continuation of an exact
+    // function that is known never to suspend, we can turn the resumption into
+    // a direct call, avoiding the continuation allocation and handler overhead.
+
+    // Continuations are single-shot, so resuming a continuation that has
+    // already been consumed will trap. If traps are assumed never to happen, we
+    // can assume this continuation will not be consumed on another path and
+    // look through tees and conditional branches. Otherwise, avoid looking
+    // through them to ensure the continuation cannot be consumed elsewhere.
+    auto behavior = getPassOptions().trapsNeverHappen
+                      ? Properties::FallthroughBehavior::AllowTeeBrIf
+                      : Properties::FallthroughBehavior::NoTeeBrIf;
+
+    auto* contExpr = Properties::getFallthrough(
+      curr->cont, getPassOptions(), *getModule(), behavior);
+    auto* contNew = contExpr->dynCast<ContNew>();
+    if (!contNew) {
+      return;
+    }
+    if (contNew->func->type == Type::unreachable) {
+      return;
+    }
+
+    auto* funcExpr =
+      Properties::getFallthrough(contNew->func, getPassOptions(), *getModule());
+    auto* refFunc = funcExpr->dynCast<RefFunc>();
+    if (!refFunc) {
+      return;
+    }
+
+    auto* target = getModule()->getFunctionOrNull(refFunc->func);
+    if (!target || target->imported()) {
+      return;
+    }
+
+    if (!target->effects || target->effects->suspends) {
+      return;
+    }
+
+    auto* block =
+      ChildLocalizer(curr, getFunction(), *getModule(), getPassOptions())
+        .getChildrenReplacement();
+    Builder builder(*getModule());
+    Type results = target->getResults();
+    block->list.push_back(
+      builder.makeCall(target->name, curr->operands, results));
+    block->type = results;
+    replaceCurrent(block);
   }
 
   // Note on removing casts (which the following utilities, skipNonNullCast and
@@ -1529,6 +1605,9 @@ struct OptimizeInstructions
   //    Given the large amount of potential benefit we can get from a successful
   //    optimization in GUFA, any reduction there may be a bad idea, so we
   //    should be very careful and probably *not* remove such casts.
+  //
+  // The only case where we are always ok to remove such casts is when lastOpts
+  // is true, because nothing significant runs after us that can be harmed.
 
   // If an instruction traps on a null input, there is no need for a
   // ref.as_non_null on that input: we will trap either way (and the binaryen
@@ -1551,6 +1630,17 @@ struct OptimizeInstructions
   // ref.as_non_null then the struct.set will still trap, of course, but that
   // will only happen *after* the call, which is wrong.
   void skipNonNullCast(Expression*& input, Expression* parent) {
+    // If we must never reorder code, then we cannot remove a non-null cast.
+    // Such removals are valid because we move the trap later (see the
+    // struct.set in the example above: we can remove the ref.as_non_null
+    // because the set will trap anyhow, so we are pushing the trap onward; in
+    // the example above we have a call we can't move past, and in neverReorder
+    // mode we need to care about things like branch hints, which do not have
+    // effects, hence the need for the special neverReorder flag).
+    if (neverReorder) {
+      return;
+    }
+
     // Check the other children for the ordering problem only if we find a
     // possible optimization, to avoid wasted work.
     bool checkedSiblings = false;
@@ -1619,8 +1709,11 @@ struct OptimizeInstructions
           continue;
         }
       } else if (auto* cast = input->dynCast<RefCast>()) {
-        if (requiredType == Type::none ||
-            Type::isSubType(cast->ref->type, requiredType)) {
+        // Removing a descriptor cast also removes the descriptor operand, which
+        // we can only do if it has no side effects.
+        if ((!cast->desc || !effects(cast->desc).hasSideEffects()) &&
+            (requiredType == Type::none ||
+             Type::isSubType(cast->ref->type, requiredType))) {
           input = cast->ref;
           continue;
         }
@@ -1644,8 +1737,12 @@ struct OptimizeInstructions
   }
 
   Expression* getResultOfFirst(Expression* first, Expression* second) {
-    return wasm::getResultOfFirst(
-      first, second, getFunction(), getModule(), getPassOptions());
+    return wasm::getResultOfFirst(first,
+                                  second,
+                                  getFunction(),
+                                  getModule(),
+                                  getPassOptions(),
+                                  neverReorder);
   }
 
   // Optimize an instruction and the reference it operates on, under the
@@ -1691,11 +1788,13 @@ struct OptimizeInstructions
       // function and the null does not actually flow out. We can only optimize
       // here if a null definitely flows out (as only that would cause a trap).
       auto flowsOutNull = [&](Expression* child) {
-        return child->type.isNull() && !effects(child).transfersControlFlow();
+        return child->type.isBottomRef() &&
+               !effects(child).transfersControlFlow();
       };
 
       if (auto* iff = ref->dynCast<If>()) {
-        if (iff->ifFalse) {
+        if (iff->condition->type != Type::unreachable) {
+          assert(iff->ifFalse);
           if (flowsOutNull(iff->ifTrue)) {
             if (ref->type != iff->ifFalse->type) {
               refinalize = true;
@@ -1717,15 +1816,14 @@ struct OptimizeInstructions
 
       if (auto* select = ref->dynCast<Select>()) {
         // We must check for unreachability explicitly here because a full
-        // refinalize only happens at the end. That is, the select may stil be
+        // refinalize only happens at the end. That is, the select may still be
         // reachable after we turned one child into an unreachable, and we are
         // calling getResultOfFirst which will error on unreachability.
         if (flowsOutNull(select->ifTrue) &&
             select->ifFalse->type != Type::unreachable) {
           ref = builder.makeSequence(
             builder.makeDrop(select->ifTrue),
-            getResultOfFirst(select->ifFalse,
-                             builder.makeDrop(select->condition)));
+            getResultOfFirst(select->ifFalse, select->condition));
           return false;
         }
         if (flowsOutNull(select->ifFalse) &&
@@ -1748,7 +1846,7 @@ struct OptimizeInstructions
     //      (ref.cast      ;; now non-nullable
     //
     // Either way we trap here, but refining the type may have benefits later.
-    if (ref->type.isNullable()) {
+    if (ref->type.isNullableRef()) {
       if (auto* cast = ref->dynCast<RefCast>()) {
         // Note that we must be the last child of the parent, otherwise effects
         // in the middle may need to remain:
@@ -1758,25 +1856,20 @@ struct OptimizeInstructions
         //      (call ..
         //
         // The call here must execute before the trap in the struct.set. To
-        // avoid that problem, inspect all children after us. If there are no
-        // such children, then there is no problem; if there are, see below.
+        // avoid that problem, inspect all children after us: making the cast
+        // non-nullable moves the trap on null from the parent to before them,
+        // which is only valid if none of them must remain ordered before a
+        // trap.
+        EffectAnalyzer trapEffects(getPassOptions(), *getModule());
+        trapEffects.trap = true;
         auto canOptimize = true;
         auto seenRef = false;
         for (auto* child : ChildIterator(curr)) {
           if (child == ref) {
             seenRef = true;
-          } else if (seenRef) {
-            // This is a child after the reference. Check it for effects. For
-            // simplicity, focus on the case of traps-never-happens: if we can
-            // assume no trap occurs in the parent, then there must not be a
-            // trap in the child either, unless control flow transfers and we
-            // might not reach the parent.
-            // TODO: handle more cases.
-            if (!getPassOptions().trapsNeverHappen ||
-                effects(child).transfersControlFlow()) {
-              canOptimize = false;
-              break;
-            }
+          } else if (seenRef && effects(child).orderedBefore(trapEffects)) {
+            canOptimize = false;
+            break;
           }
         }
         if (canOptimize) {
@@ -1787,7 +1880,7 @@ struct OptimizeInstructions
 
     auto fallthrough = getFallthrough(ref);
 
-    if (fallthrough->type.isNull()) {
+    if (fallthrough->type.isBottomRef()) {
       replaceCurrent(
         getDroppedChildrenAndAppend(curr, builder.makeUnreachable()));
       return true;
@@ -1815,7 +1908,7 @@ struct OptimizeInstructions
     auto leftIsHeapSubtype = HeapType::isSubType(leftHeapType, rightHeapType);
     auto rightIsHeapSubtype = HeapType::isSubType(rightHeapType, leftHeapType);
     if (!leftIsHeapSubtype && !rightIsHeapSubtype &&
-        (leftType.isNonNullable() || rightType.isNonNullable())) {
+        (leftType.isNonNullableRef() || rightType.isNonNullableRef())) {
       // The heap types have no intersection, so the only thing that can
       // possibly appear on both sides is null, but one of the two is non-
       // nullable, which rules that out. So there is no way that the same
@@ -1910,13 +2003,17 @@ struct OptimizeInstructions
 
   void visitStructGet(StructGet* curr) {
     skipNonNullCast(curr->ref, curr);
-    trapOnNull(curr, curr->ref);
-    // Relax acquire loads of unshared fields to unordered because they cannot
-    // synchronize with other threads.
-    // TODO: Relax all other memory orderings as well.
-    if (curr->order == MemoryOrder::AcqRel && curr->ref->type.isRef() &&
-        !curr->ref->type.getHeapType().isShared()) {
-      curr->order = MemoryOrder::Unordered;
+    if (trapOnNull(curr, curr->ref)) {
+      return;
+    }
+    // Relax atomic loads of unshared or immutable fields to unordered because
+    // they cannot synchronize with other threads.
+    if (curr->order != MemoryOrder::Unordered && curr->ref->type.isStruct()) {
+      auto heapType = curr->ref->type.getHeapType();
+      if (!heapType.isShared() ||
+          heapType.getStruct().fields[curr->index].mutable_ == Immutable) {
+        curr->order = MemoryOrder::Unordered;
+      }
     }
   }
 
@@ -1935,10 +2032,9 @@ struct OptimizeInstructions
       }
     }
 
-    // Relax release stores of unshared fields to unordered because they cannot
+    // Relax atomic stores of unshared fields to unordered because they cannot
     // synchronize with other threads.
-    // TODO: Relax all other memory orderings as well.
-    if (curr->order == MemoryOrder::AcqRel && curr->ref->type.isRef() &&
+    if (curr->order != MemoryOrder::Unordered && curr->ref->type.isStruct() &&
         !curr->ref->type.getHeapType().isShared()) {
       curr->order = MemoryOrder::Unordered;
     }
@@ -1964,17 +2060,17 @@ struct OptimizeInstructions
 
     Builder builder(*getModule());
 
-    // This RMW is either to non-shared memory or has acquire-release ordering.
-    // In the former case, it trivially does not synchronize with other threads
-    // and we can optimize to our heart's content. In the latter case, if we
-    // know the RMW does not change the value in memory, then we can consider
-    // all subsequent reads as reading from the previous write rather than from
-    // this RMW op, which means this RMW does not synchronize with later reads
-    // and we can optimize out the write part. This optimization wouldn't be
-    // valid for sequentially consistent RMW ops because the next reads from
-    // this location in the total order of seqcst ops would have to be
-    // considered to be reading from this RMW and therefore would synchronize
-    // with it.
+    // This RMW is either to non-shared memory or has acquire-release or
+    // relaxed ordering. In the former case, it trivially does not synchronize
+    // with other threads and we can optimize to our heart's content. In the
+    // latter case, if we know the RMW does not change the value in memory, then
+    // we can consider all subsequent reads as reading from the previous write
+    // rather than from this RMW op, which means this RMW does not synchronize
+    // with later reads and we can optimize out the write part. This
+    // optimization wouldn't be valid for sequentially consistent RMW ops
+    // because the next reads from this location in the total order of seqcst
+    // ops would have to be considered to be reading from this RMW and therefore
+    // would synchronize with it.
     auto* value = getFallthrough(curr->value);
     if (Properties::isSingleConstantExpression(value)) {
       auto val = Properties::getLiteral(value);
@@ -1994,11 +2090,14 @@ struct OptimizeInstructions
           break;
       }
       if (canOptimize) {
-        replaceCurrent(builder.makeStructGet(
-          curr->index,
-          getResultOfFirst(curr->ref, builder.makeDrop(curr->value)),
-          curr->order,
-          curr->type));
+        auto order = curr->ref->type.getHeapType().isShared()
+                       ? curr->order
+                       : MemoryOrder::Unordered;
+        replaceCurrent(
+          builder.makeStructGet(curr->index,
+                                getResultOfFirst(curr->ref, curr->value),
+                                order,
+                                curr->type));
         return;
       }
     }
@@ -2090,17 +2189,20 @@ struct OptimizeInstructions
       return;
     }
 
-    // Just like other RMW operations, unshared or release-acquire cmpxchg can
-    // be optimized to just a read if it is known not to change the in-memory
-    // value. This is the case when `expected` and `replacement` are known to be
-    // the same.
+    // Just like other RMW operations, unshared, acquire-release, or relaxed
+    // cmpxchg can be optimized to just a read if it is known not to change the
+    // in-memory value. This is the case when `expected` and `replacement` are
+    // known to be the same.
     if (areConsecutiveInputsEqual(curr->expected, curr->replacement)) {
       auto* ref = getResultOfFirst(
         curr->ref,
         builder.makeSequence(builder.makeDrop(curr->expected),
                              builder.makeDrop(curr->replacement)));
+      auto order = curr->ref->type.getHeapType().isShared()
+                     ? curr->order
+                     : MemoryOrder::Unordered;
       replaceCurrent(
-        builder.makeStructGet(curr->index, ref, curr->order, curr->type));
+        builder.makeStructGet(curr->index, ref, order, curr->type));
       return;
     }
 
@@ -2275,9 +2377,108 @@ struct OptimizeInstructions
     replaceCurrent(block);
   }
 
+  void visitArrayNewData(ArrayNewData* curr) {
+    // Lower array.new_data with constant operands to array.new_default,
+    // array.new or array.new_fixed. Unlike array.new_data, those are constant
+    // expressions, and more optimizations understand them.
+    if (curr->type == Type::unreachable) {
+      return;
+    }
+
+    auto* offsetConst = curr->offset->dynCast<Const>();
+    auto* sizeConst = curr->size->dynCast<Const>();
+    if (!offsetConst || !sizeConst) {
+      return;
+    }
+
+    auto* seg = getModule()->getDataSegment(curr->segment);
+    if (!seg->isPassive()) {
+      // Active segments are implicitly dropped upon module instantiation.
+      return;
+    }
+
+    auto heapType = curr->type.getHeapType();
+    const auto& element = heapType.getArray().element;
+
+    Address offset = offsetConst->value.getUnsigned();
+    Address size = sizeConst->value.getUnsigned();
+    Address elemBytes = element.getByteSize();
+    Address end;
+    if (std::ckd_add<uint64_t>(&end.addr, offset, size * elemBytes) ||
+        end > seg->data.size()) {
+      // This will trap.
+      return;
+    }
+
+    // A dropped segment acts as if it had length 0, so unless end == 0 this
+    // traps if the segment was dropped at runtime, which we can't rule out.
+    // TODO: Optimize without TNH if the segment is never dropped.
+    if (end > 0 && !getPassOptions().trapsNeverHappen) {
+      return;
+    }
+
+    Builder builder(*getModule());
+
+    if (size == 0) {
+      replaceCurrent(builder.makeArrayNewFixed(heapType, {}));
+      return;
+    }
+
+    auto readElement = [&](Index i) -> Literal {
+      const auto* src = &seg->data[offset + i * elemBytes];
+      // Packed values are truncated when stored, so the extension doesn't
+      // matter; sign-extending gives the shorter encoding (-1 vs 255).
+      return Literal::makeFromMemory(src, element.type, element.getByteSize());
+    };
+
+    // If all elements are equal, array.new is compact at any size.
+    auto first = readElement(0);
+    bool allEqual = true;
+    for (Index i = 1; i < size; i++) {
+      if (readElement(i) != first) {
+        allEqual = false;
+        break;
+      }
+    }
+    if (allEqual) {
+      // visitArrayNew optimizes this further when the value is the default
+      // (to array.new_default) or the size is 1 (to array.new_fixed).
+      auto* sizeExpr = builder.makeConst(int32_t(size));
+      replaceCurrent(
+        builder.makeArrayNew(heapType, sizeExpr, builder.makeConst(first)));
+      return;
+    }
+
+    // array.new_fixed needs a full *.const per element while the segment
+    // stores raw bytes, so only do this for small arrays. Empirically, 64 sits
+    // in a natural gap between small/medium array literals (2D array rows,
+    // enum/switch tables, etc.) and large bulk lookup tables (100+ elements).
+    constexpr uint64_t MaxArrayNewFixedSize = 64;
+    if (size > MaxArrayNewFixedSize) {
+      return;
+    }
+    std::vector<Expression*> values;
+    values.reserve(size);
+    for (Index i = 0; i < size; i++) {
+      values.push_back(builder.makeConst(readElement(i)));
+    }
+    replaceCurrent(builder.makeArrayNewFixed(heapType, values));
+  }
+
   void visitArrayGet(ArrayGet* curr) {
     skipNonNullCast(curr->ref, curr);
-    trapOnNull(curr, curr->ref);
+    if (trapOnNull(curr, curr->ref)) {
+      return;
+    }
+    // Relax atomic loads of unshared or immutable elements to unordered because
+    // they cannot synchronize with other threads.
+    if (curr->order != MemoryOrder::Unordered && curr->ref->type.isArray()) {
+      auto heapType = curr->ref->type.getHeapType();
+      if (!heapType.isShared() ||
+          heapType.getArray().element.mutable_ == Immutable) {
+        curr->order = MemoryOrder::Unordered;
+      }
+    }
   }
 
   void visitArraySet(ArraySet* curr) {
@@ -2290,6 +2491,13 @@ struct OptimizeInstructions
       if (auto field = GCTypeUtils::getField(curr->ref->type)) {
         optimizeStoredValue(curr->value, field->getByteSize());
       }
+    }
+
+    // Relax atomic stores of unshared elements to unordered because they cannot
+    // synchronize with other threads.
+    if (curr->order != MemoryOrder::Unordered && curr->ref->type.isArray() &&
+        !curr->ref->type.getHeapType().isShared()) {
+      curr->order = MemoryOrder::Unordered;
     }
   }
 
@@ -2337,9 +2545,9 @@ struct OptimizeInstructions
           // null, because then we never get around to comparing the
           // descriptors. We still need to preserve the trap on null
           // descriptors, though.
-          if (refType.isNull()) {
-            assert(curr->type.isNullable());
-            if (curr->desc->type.isNullable()) {
+          if (refType.isBottomRef()) {
+            assert(curr->type.isNullableRef());
+            if (curr->desc->type.isNullableRef()) {
               curr->desc = builder.makeRefAs(RefAsNonNull, curr->desc);
             }
             replaceCurrent(getDroppedChildrenAndAppend(
@@ -2394,7 +2602,7 @@ struct OptimizeInstructions
           // because the intermediate expressions might have had side effects or
           // we need to check exactness. We can replace the cast with a drop
           // followed by a direct return of the value, though.
-          if (ref->type.isNull()) {
+          if (ref->type.isBottomRef()) {
             // We can materialize the resulting null value directly.
             //
             // The type must be nullable for us to do that, which it normally
@@ -2411,7 +2619,7 @@ struct OptimizeInstructions
             // to be successful, but since the input is uninhabitable we won't
             // even reach the cast. Such casts will be evaluated as
             // Unreachable, so we'll not hit this assertion.
-            assert(curr->type.isNullable());
+            assert(curr->type.isNullableRef());
             auto nullType = curr->type.getHeapType().getBottom();
             replaceCurrent(
               getDroppedChildrenAndAppend(curr,
@@ -2455,7 +2663,7 @@ struct OptimizeInstructions
         // In this case, the cast succeeds because the value must be null, so we
         // can fall through to handle that case.
         assert(Type::isSubType(refType, ref->type));
-        assert(refType.getHeapType().isBottom());
+        assert(refType.isBottomRef());
       }
         [[fallthrough]];
       case GCTypeUtils::SuccessOnlyIfNull: {
@@ -2493,7 +2701,7 @@ struct OptimizeInstructions
       return;
     }
 
-    if (curr->type.isNonNullable() && trapOnNull(curr, curr->ref)) {
+    if (curr->type.isNonNullableRef() && trapOnNull(curr, curr->ref)) {
       return;
     }
 
@@ -2517,7 +2725,7 @@ struct OptimizeInstructions
     // we can improve nullability.
     Type improvedType = curr->type;
     if (curr->desc) {
-      if (curr->type.isNullable() && refType.isNonNullable()) {
+      if (curr->type.isNullableRef() && refType.isNonNullableRef()) {
         improvedType = curr->type.with(NonNullable);
       }
     } else {
@@ -2550,13 +2758,41 @@ struct OptimizeInstructions
       // traps are allowed, then we cannot remove the potentially-trapping
       // child, though.
       bool notWeaker = Type::isSubType(curr->type, child->type);
-      bool safe = !child->desc || getPassOptions().trapsNeverHappen;
-      if (notWeaker && safe) {
+      auto& options = getPassOptions();
+      auto canTrap = !options.trapsNeverHappen;
+      bool safe = !child->desc || !canTrap;
+      bool canOptimize = notWeaker && safe;
+      if (canOptimize && curr->desc && canTrap) {
+        // There is another child here, which might trap, and we need to
+        // consider that in this situation:
+        //
+        //  (outer.cast
+        //    (inner.cast (inner.ref))
+        //    (descriptor with effects)
+        //  )
+        //
+        //  =>
+        //
+        //  (outer.cast
+        //    (inner.ref)                ;; inner cast was removed
+        //    (descriptor with effects)
+        //  )
+        //
+        // It is safe to remove the inner cast, as if it trapped, the outer one
+        // would still trap. But if there is a descriptor, then we are moving
+        // the trap across the descriptor, and shouldn't cross effects there.
+        EffectAnalyzer descEffects(options, *getModule(), curr->desc);
+        ShallowEffectAnalyzer movingEffects(options, *getModule(), curr->ref);
+        if (movingEffects.orderedBefore(descEffects)) {
+          canOptimize = false;
+        }
+      }
+      if (canOptimize) {
         if (child->desc) {
           // Reorder the child's reference past its dropped descriptor if
           // necessary.
           auto* block =
-            ChildLocalizer(child, getFunction(), *getModule(), getPassOptions())
+            ChildLocalizer(child, getFunction(), *getModule(), options)
               .getChildrenReplacement();
           block->list.push_back(child->ref);
           block->type = child->ref->type;
@@ -2662,7 +2898,7 @@ struct OptimizeInstructions
     // constant, but this warrants more investigation. TODO
 
     Builder builder(*getModule());
-    if (curr->value->type.isNonNullable()) {
+    if (curr->value->type.isNonNullableRef()) {
       replaceCurrent(
         builder.makeSequence(builder.makeDrop(curr->value),
                              builder.makeConst(Literal::makeZero(Type::i32))));
@@ -2716,7 +2952,7 @@ struct OptimizeInstructions
       return;
     }
     skipNonNullCast(curr->value, curr);
-    if (!curr->value->type.isNullable()) {
+    if (!curr->value->type.isNullableRef()) {
       replaceCurrent(curr->value);
       return;
     }
@@ -2731,7 +2967,7 @@ struct OptimizeInstructions
     if (auto* cast = curr->value->dynCast<RefCast>()) {
       // The cast cannot be non-nullable, or we would have handled this right
       // above by just removing the ref.as, since it would not be needed.
-      assert(!cast->type.isNonNullable());
+      assert(!cast->type.isNonNullableRef());
       cast->type = cast->type.with(NonNullable);
       replaceCurrent(cast);
     }
@@ -2740,6 +2976,51 @@ struct OptimizeInstructions
   void visitRefGetDesc(RefGetDesc* curr) {
     skipNonNullCast(curr->ref, curr);
     trapOnNull(curr, curr->ref);
+  }
+
+  void visitPublish(Publish* curr) {
+    if (curr->type == Type::unreachable) {
+      return;
+    }
+
+    // Publish of a reference that cannot be a shared array or struct can be
+    // removed.
+    auto canBeSharedArrayOrStruct = [](Type type) {
+      if (!type.isRef()) {
+        return false;
+      }
+      auto ht = type.getHeapType();
+      if (ht.isBottom() || ht.isMaybeShared(HeapType::i31)) {
+        return false;
+      }
+      return HeapType::isSubType(ht, HeapTypes::any.getBasic(Shared));
+    };
+
+    if (!canBeSharedArrayOrStruct(getFallthroughType(curr->ref))) {
+      replaceCurrent(curr->ref);
+      return;
+    }
+
+    auto isAllocation = [](Expression* expr) {
+      return expr->is<StructNew>() || expr->is<ArrayNew>() ||
+             expr->is<ArrayNewData>() || expr->is<ArrayNewElem>() ||
+             expr->is<ArrayNewFixed>();
+    };
+
+    // Publish of publish or of a struct/array allocation can be removed.
+    Expression* fallthrough = curr->ref;
+    while (true) {
+      if (fallthrough->is<Publish>() || isAllocation(fallthrough)) {
+        replaceCurrent(curr->ref);
+        return;
+      }
+      auto* next = Properties::getImmediateFallthrough(
+        fallthrough, getPassOptions(), *getModule());
+      if (next == fallthrough) {
+        break;
+      }
+      fallthrough = next;
+    }
   }
 
   void visitTupleExtract(TupleExtract* curr) {
@@ -2761,7 +3042,7 @@ struct OptimizeInstructions
     }
   }
 
-  Index getMaxBitsForLocal(LocalGet* get) {
+  Index getMaxBitsForLocal(LocalGet* get) const override {
     // check what we know about the local (we may know nothing, if this local
     // was added after the pass scanned for locals; in that case, full
     // optimization may require another cycle)
@@ -2771,9 +3052,17 @@ struct OptimizeInstructions
     return getBitsForType(get->type);
   }
 
+  Index getSignExtKeptBitsForLocal(LocalGet* get) const override {
+    if (get->index < localInfo.size()) {
+      return localInfo[get->index].signExtKeptBits;
+    }
+    return 0;
+  }
+
 private:
   // Information about our locals
   std::vector<LocalInfo> localInfo;
+  Bits::Provider bits{this};
 
   // Checks if the first is a local.tee and the second a local.get of that same
   // index. This is useful in the methods right below us, as it is a common
@@ -2843,6 +3132,16 @@ private:
         left = br->value;
         continue;
       }
+      if (auto* cast = left->dynCast<RefCast>(); cast && cast->desc) {
+        interferingEffects.walk(cast->desc);
+        left = cast->ref;
+        continue;
+      }
+      if (auto* br = left->dynCast<BrOn>(); br && br->desc) {
+        interferingEffects.walk(br->desc);
+        left = br->ref;
+        continue;
+      }
       // We have found the real fallthrough expression.
       break;
     }
@@ -2851,6 +3150,12 @@ private:
     // time, it is the expressions that execute before, not after, the
     // fallthrough that can affect its value.
     while (true) {
+      if (right->is<Loop>()) {
+        // Inside a loop, expressions after the fallthrough can execute in prior
+        // iterations and affect the fallthrough value. For simplicity, give up
+        // rather than tracking those effects.
+        return false;
+      }
       auto* next = Properties::getImmediateFallthrough(
         right, getPassOptions(), *getModule());
       if (next == right) {
@@ -3206,7 +3511,7 @@ private:
         // bool(i32(x) % min_s)  ==>  bool(x & max_s)
         if (auto* c = binary->right->dynCast<Const>()) {
           if (c->value.isSignedMin() ||
-              Bits::isPowerOf2(c->value.abs().geti32())) {
+              std::has_single_bit(uint32_t(c->value.abs().geti32()))) {
             binary->op = AndInt32;
             if (c->value.isSignedMin()) {
               c->value = Literal::makeSignedMax(Type::i32);
@@ -3217,10 +3522,10 @@ private:
           }
         }
       }
-      if (auto* ext = Properties::getSignExtValue(binary)) {
+      if (auto* ext = Bits::getSignExtValue(binary)) {
         // use a cheaper zero-extent, we just care about the boolean value
         // anyhow
-        return makeZeroExt(ext, Properties::getSignExtBits(binary));
+        return makeZeroExt(ext, Bits::getSignExtKeptBits(binary));
       }
     } else if (auto* block = boolean->dynCast<Block>()) {
       if (block->type == Type::i32 && block->list.size() > 0) {
@@ -3343,10 +3648,9 @@ private:
         }
       }
     }
-    if (curr->type == Type::i32 &&
-        Bits::getMaxBits(curr->condition, this) <= 1 &&
-        Bits::getMaxBits(curr->ifTrue, this) <= 1 &&
-        Bits::getMaxBits(curr->ifFalse, this) <= 1) {
+    if (curr->type == Type::i32 && bits.getMaxBits(curr->condition) <= 1 &&
+        bits.getMaxBits(curr->ifTrue) <= 1 &&
+        bits.getMaxBits(curr->ifFalse) <= 1) {
       // The condition and both arms are i32 booleans, which allows us to do
       // boolean optimizations.
       Expression* x;
@@ -3410,24 +3714,17 @@ private:
       if (matches(curr, select(any(&ifTrue), any(&ifFalse), any(&c)))) {
         // Check if the values are identical and we can keep just the first one.
         if (areConsecutiveInputsEqualAndFoldable(ifTrue, ifFalse)) {
+          // We generally skip optimizing unreachable selects, but an
+          // optimization on the children might have made them newly
+          // unreachable.
+          if (!ifTrue->type.isConcrete()) {
+            return nullptr;
+          }
           // We can keep just the ifTrue branch, but we need to move its value
           // past the condition. If there are side effects that force us to use
           // a scratch local, then it is probably worth the extra local to
           // execute the value expression once instead of twice.
-          if (canReorder(ifTrue, c)) {
-            return builder.makeSequence(builder.makeDrop(c), ifTrue);
-          }
-          // We generally skip optimizing unreachable selects, but an
-          // optimization on the children might have made them newly
-          // unreachable. We cannot create a scratch local in that case.
-          if (!ifTrue->type.isConcrete()) {
-            return nullptr;
-          }
-          auto scratch = builder.addVar(getFunction(), ifTrue->type);
-          return builder.makeBlock(
-            {builder.makeLocalSet(scratch, ifTrue),
-             builder.makeDrop(c),
-             builder.makeLocalGet(scratch, ifTrue->type)});
+          return getResultOfFirst(ifTrue, c);
         }
         // Otherwise, check if the values are identical, but we would have to
         // keep both. In this case the benefit is less, so we only optimize if
@@ -3864,7 +4161,7 @@ private:
     auto* right = curr->right;
 
     // Check left's max bits and right is constant.
-    auto leftMaxBits = Bits::getMaxBits(left, this);
+    auto leftMaxBits = bits.getMaxBits(left);
     uint64_t maskLeft;
     // leftMaxBits may be greater than size if the lhs is unreachable but has
     // not been refinalized yet.
@@ -4111,11 +4408,10 @@ private:
   //  * Often shifts are more common than muls.
   //  * The constant is smaller.
   template<typename T> Expression* optimizePowerOf2Mul(Binary* binary, T c) {
-    static_assert(std::is_same<T, uint32_t>::value ||
-                    std::is_same<T, uint64_t>::value,
+    static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>,
                   "type mismatch");
-    auto shifts = Bits::countTrailingZeroes(c);
-    binary->op = std::is_same<T, uint32_t>::value ? ShlInt32 : ShlInt64;
+    auto shifts = std::countr_zero(c);
+    binary->op = std::is_same_v<T, uint32_t> ? ShlInt32 : ShlInt64;
     binary->right->cast<Const>()->value = Literal(static_cast<T>(shifts));
     return binary;
   }
@@ -4126,20 +4422,18 @@ private:
   //  * Usually ands are more common than urems.
   //  * The constant is slightly smaller.
   template<typename T> Expression* optimizePowerOf2URem(Binary* binary, T c) {
-    static_assert(std::is_same<T, uint32_t>::value ||
-                    std::is_same<T, uint64_t>::value,
+    static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>,
                   "type mismatch");
-    binary->op = std::is_same<T, uint32_t>::value ? AndInt32 : AndInt64;
+    binary->op = std::is_same_v<T, uint32_t> ? AndInt32 : AndInt64;
     binary->right->cast<Const>()->value = Literal(c - 1);
     return binary;
   }
 
   template<typename T> Expression* optimizePowerOf2UDiv(Binary* binary, T c) {
-    static_assert(std::is_same<T, uint32_t>::value ||
-                    std::is_same<T, uint64_t>::value,
+    static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>,
                   "type mismatch");
-    auto shifts = Bits::countTrailingZeroes(c);
-    binary->op = std::is_same<T, uint32_t>::value ? ShrUInt32 : ShrUInt64;
+    auto shifts = std::countr_zero(c);
+    binary->op = std::is_same_v<T, uint32_t> ? ShrUInt32 : ShrUInt64;
     binary->right->cast<Const>()->value = Literal(static_cast<T>(shifts));
     return binary;
   }
@@ -4162,19 +4456,20 @@ private:
     // So inversion of C_pot is valid because it changes only the sign
     // of the exponent part and doesn't touch the significand part,
     // which remains the same (zeros).
-    static_assert(std::is_same<T, float>::value ||
-                    std::is_same<T, double>::value,
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
                   "type mismatch");
     double invDivisor = 1.0 / (double)c;
-    binary->op = std::is_same<T, float>::value ? MulFloat32 : MulFloat64;
+    binary->op = std::is_same_v<T, float> ? MulFloat32 : MulFloat64;
     binary->right->cast<Const>()->value = Literal(static_cast<T>(invDivisor));
     return binary;
   }
 
   Expression* makeZeroExt(Expression* curr, int32_t bits) {
     Builder builder(*getModule());
-    return builder.makeBinary(
-      AndInt32, curr, builder.makeConst(Literal(Bits::lowBitMask(bits))));
+    return builder.makeBinary(Abstract::getBinary(curr->type, Abstract::And),
+                              curr,
+                              builder.makeConst(Literal::makeFromInt64(
+                                Bits::lowBitMask64(bits), curr->type)));
   }
 
   // given an "almost" sign extend - either a proper one, or it
@@ -4194,22 +4489,29 @@ private:
     return inner;
   }
 
-  // Check if an expression is already sign-extended to an exact number of bits.
-  bool isSignExted(Expression* curr, Index bits) {
-    return getSignExtBits(curr) == bits;
+  // Given `ext`, the value being sign-extended by a parent sign-extension from
+  // `bits` low bits (e.g. 8 for `extend8_s` or `(x << 24) >>_s 24`), fold the
+  // sign-extension into a narrow load if possible.
+  bool trySignExtLoad(Expression* ext, Index bits) {
+    if (auto* load = getFallthrough(ext)->dynCast<Load>()) {
+      // Pattern match a load of 8 bits and a sign extend to 8 bits, etc.
+      if (LoadUtils::canBeSigned(load) && load->bytes * 8 == bits) {
+        // If the value falls through, we can't alter the load, as it might be
+        // captured in a tee.
+        if (load->signed_ || load == ext) {
+          load->signed_ = true;
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
-  // Returns the number of bits an expression is sign-extended (or 0 if it is
-  // not).
-  Index getSignExtBits(Expression* curr) {
-    if (Properties::getSignExtValue(curr)) {
-      return Properties::getSignExtBits(curr);
-    }
-    if (auto* get = curr->dynCast<LocalGet>()) {
-      // Check what we know about the local.
-      return localInfo[get->index].signExtBits;
-    }
-    return 0;
+  // Check if an expression is already sign-extended with at most |keptBits|
+  // kept bits.
+  bool hasSignExtKeptBits(Expression* curr, Index keptBits) {
+    auto currKeptBits = bits.getSignExtKeptBits(curr);
+    return currKeptBits > 0 && currKeptBits <= keptBits;
   }
 
   // optimize trivial math operations, given that the right side of a binary
@@ -4242,7 +4544,7 @@ private:
           curr,
           binary(Mul, binary(&inner, Sub, ival(0), any(&left)), ival()))) {
       if (getPassOptions().shrinkLevel != 0 ||
-          !Bits::isPowerOf2(right->value.getInteger())) {
+          !std::has_single_bit(uint64_t(right->value.getInteger()))) {
         right->value = right->value.neg();
         curr->left = left;
         return curr;
@@ -4269,7 +4571,7 @@ private:
       if (matches(curr,
                   binary(Ne, binary(&inner, RemS, any(), ival(&c)), ival(0))) &&
           (c->value.isSignedMin() ||
-           Bits::isPowerOf2(c->value.abs().getInteger()))) {
+           std::has_single_bit(c->value.abs().getUnsigned()))) {
         inner->op = Abstract::getBinary(c->type, And);
         if (c->value.isSignedMin()) {
           c->value = Literal::makeSignedMax(c->type);
@@ -4281,29 +4583,26 @@ private:
     }
     // i32(bool(x)) == 1  ==>  i32(bool(x))
     // i32(bool(x)) != 0  ==>  i32(bool(x))
-    // i32(bool(x)) & 1   ==>  i32(bool(x))
-    // i64(bool(x)) & 1   ==>  i64(bool(x))
     if ((matches(curr, binary(EqInt32, any(&left), i32(1))) ||
-         matches(curr, binary(NeInt32, any(&left), i32(0))) ||
-         matches(curr, binary(And, any(&left), ival(1)))) &&
-        Bits::getMaxBits(left, this) == 1) {
+         matches(curr, binary(NeInt32, any(&left), i32(0)))) &&
+        bits.getMaxBits(left) == 1) {
       return left;
     }
     // i64(bool(x)) == 1  ==>  i32(bool(x))
     // i64(bool(x)) != 0  ==>  i32(bool(x))
     if ((matches(curr, binary(EqInt64, any(&left), i64(1))) ||
          matches(curr, binary(NeInt64, any(&left), i64(0)))) &&
-        Bits::getMaxBits(left, this) == 1) {
+        bits.getMaxBits(left) == 1) {
       return builder.makeUnary(WrapInt64, left);
     }
     // bool(x) != 1  ==>  !bool(x)
     if (matches(curr, binary(Ne, any(&left), ival(1))) &&
-        Bits::getMaxBits(left, this) == 1) {
+        bits.getMaxBits(left) == 1) {
       return builder.makeUnary(Abstract::getUnary(type, EqZ), left);
     }
     // bool(x)  ^ 1  ==>  !bool(x)
     if (matches(curr, binary(Xor, any(&left), ival(1))) &&
-        Bits::getMaxBits(left, this) == 1) {
+        bits.getMaxBits(left) == 1) {
       auto* result = builder.makeUnary(Abstract::getUnary(type, EqZ), left);
       if (left->type == Type::i64) {
         // Xor's result is also an i64 in this case, but EqZ returns i32, so we
@@ -4317,15 +4616,11 @@ private:
     }
     // bool(x) | 1  ==>  1
     if (matches(curr, binary(Or, any(&left), ival(1))) &&
-        Bits::getMaxBits(left, this) == 1) {
+        bits.getMaxBits(left) == 1) {
       return getDroppedChildrenAndAppend(curr, right);
     }
 
     // Operations on all 1s
-    // x & -1   ==>   x
-    if (matches(curr, binary(And, any(&left), ival(-1)))) {
-      return left;
-    }
     // x | -1   ==>   -1
     if (matches(curr, binary(Or, any(&left), ival(-1)))) {
       return getDroppedChildrenAndAppend(curr, right);
@@ -4569,8 +4864,8 @@ private:
     // If we know nothing about a limit on the amount of bits on either side,
     // give up.
     auto typeMaxBits = getBitsForType(binary->type);
-    auto leftMaxBits = Bits::getMaxBits(binary->left, this);
-    auto rightMaxBits = Bits::getMaxBits(binary->right, this);
+    auto leftMaxBits = bits.getMaxBits(binary->left);
+    auto rightMaxBits = bits.getMaxBits(binary->right);
     if (std::max(leftMaxBits, rightMaxBits) == typeMaxBits) {
       return true;
     }
@@ -4704,7 +4999,7 @@ private:
       }
     }
     {
-      // TODO: Add cancelation for some large constants when shrinkLevel > 0
+      // TODO: Add cancellation for some large constants when shrinkLevel > 0
       // in FinalOptimizer.
 
       // (x >> C)  << C   =>   x & -(1 << C)
@@ -4729,7 +5024,7 @@ private:
       }
     }
     {
-      // TODO: Add cancelation for some large constants when shrinkLevel > 0
+      // TODO: Add cancellation for some large constants when shrinkLevel > 0
       // in FinalOptimizer.
 
       // (x << C) >>> C   =>   x & (-1 >>> C)
@@ -5009,11 +5304,11 @@ private:
       {
         // Check if there is a nontrivial amount of bits on the left, which may
         // provide enough to optimize.
-        auto leftMaxBits = Bits::getMaxBits(curr->left, this);
+        auto leftMaxBits = bits.getMaxBits(curr->left);
         auto type = curr->left->type;
         if (leftMaxBits < getBitsForType(type)) {
           using namespace Abstract;
-          auto rightMinBits = Bits::getMinBits(curr->right);
+          auto rightMinBits = bits.getMinBits(curr->right);
           auto rightIsNegative = rightMinBits == getBitsForType(type);
           if (leftMaxBits < rightMinBits) {
             // There are not enough bits on the left for it to be equal to the
@@ -5163,14 +5458,9 @@ private:
             // unaryOp(unaryOp(x))  ==>   unaryOp(x)
             return unaryInner;
           }
-          case ExtendS8Int32:
-          case ExtendS16Int32: {
-            assert(getModule()->features.hasSignExt());
-            return unaryInner;
-          }
           case EqZInt32: {
             // eqz(eqz(bool(x)))  ==>   bool(x)
-            if (Bits::getMaxBits(unaryInner->value, this) == 1) {
+            if (bits.getMaxBits(unaryInner->value) == 1) {
               return unaryInner->value;
             }
             break;
@@ -5306,6 +5596,12 @@ private:
     // memory.copy(dst, src, C)  ==>  store(dst, load(src))
     if (auto* csize = memCopy->size->dynCast<Const>()) {
       auto bytes = csize->value.getInteger();
+      if (options.targetJS && bytes > 1) {
+        // Multi-byte loads and stores emitted below have align=1 (and i64 or
+        // v128 types for 8 or 16 bytes), which require lowering passes that
+        // have already run when targeting JS.
+        return nullptr;
+      }
       Builder builder(*getModule());
 
       switch (bytes) {
@@ -5400,6 +5696,13 @@ private:
         {builder.makeDrop(memFill->dest), builder.makeDrop(memFill->value)});
     }
 
+    if (options.targetJS && bytes > 1) {
+      // Multi-byte stores emitted below have align=1 (and i64 or v128 types for
+      // 8 or 16 bytes), which require lowering passes that have already run
+      // when targeting JS.
+      return nullptr;
+    }
+
     const uint32_t offset = 0, align = 1;
 
     if (auto* cvalue = memFill->value->dynCast<Const>()) {
@@ -5467,8 +5770,10 @@ private:
                                        builder.makeConst<uint8_t[16]>(values),
                                        Type::v128,
                                        memFill->memory);
-            } else {
+            } else if (getPassOptions().trapsNeverHappen) {
               // { i64.store(d, C', 0), i64.store(d, C', 8) }
+              // We only do this when trapsNeverHappen, as if we trap during the
+              // second store, it leaves data written from the first.
               auto destType = memFill->dest->type;
               Index tempLocal = builder.addVar(getFunction(), destType);
               return builder.makeBlock({
@@ -5787,6 +6092,7 @@ private:
     //
     // Ignore unreachable code here; leave that for DCE.
     if (curr->type != Type::unreachable &&
+        curr->condition->type != Type::unreachable &&
         curr->ifTrue->type != Type::unreachable &&
         curr->ifFalse->type != Type::unreachable) {
       Unary* un;
@@ -5815,8 +6121,13 @@ private:
         curr->ifTrue = updateArm(curr->ifTrue);
         curr->ifFalse = updateArm(curr->ifFalse);
         un->value = curr;
+        // Both curr and un have type i32 here, so the outer type does not
+        // change, but curr is reused as un->value and its arms may now be i64
+        // (for i64.eqz). Finalize curr before replaceCurrent() re-visits un.
+        assert(curr->type == Type::i32 && un->type == Type::i32);
         curr->finalize();
-        return replaceCurrent(un);
+        replaceCurrent(un);
+        return;
       }
     }
 
@@ -5839,6 +6150,7 @@ private:
       //
       // Continue doing this while we can, noting the chain of moved expressions
       // as we go, then do a single replaceCurrent() at the end.
+      Type originalType = curr->type;
       SmallVector<Expression*, 1> chain;
       while (1) {
         // Ignore control flow structures (which are handled in MergeBlocks).
@@ -5890,21 +6202,22 @@ private:
             ChildIterator ifFalseChildren(curr->ifFalse);
             auto* ifTrueChild = *ifTrueChildren.begin();
             auto* ifFalseChild = *ifFalseChildren.begin();
-            bool validTypes = ifTrueChild->type == ifFalseChild->type;
+            bool validTypes = ifTrueChild->type == ifFalseChild->type &&
+                              ifTrueChild->type != Type::unreachable;
 
             // If the expression we are about to move outside has side effects,
             // then we cannot do so in general with a select: we'd be reducing
             // the amount of the effects as well as moving them. For an if,
             // the side effects execute once, so there is no problem.
             // TODO: handle certain side effects when possible in select
-            bool validEffects = std::is_same<T, If>::value ||
+            bool validEffects = std::is_same_v<T, If> ||
                                 !ShallowEffectAnalyzer(
                                    getPassOptions(), *getModule(), curr->ifTrue)
                                    .hasSideEffects();
 
             // In addition, check for specific limitations of select.
             bool validChildren =
-              !std::is_same<T, Select>::value ||
+              !std::is_same_v<T, Select> ||
               Properties::canEmitSelectWithArms(ifTrueChild, ifFalseChild);
 
             if (validTypes && validEffects && validChildren) {
@@ -5932,8 +6245,49 @@ private:
         break;
       }
       if (!chain.empty()) {
-        // The beginning of the chain is the new top parent.
-        return replaceCurrent(chain[0]);
+        // The beginning of the chain is the new top parent. Because we called
+        // curr->finalize() in-place above, replaceCurrent() may not see that
+        // the expression's type changed from originalType.
+        if (chain[0]->type != originalType) {
+          refinalize = true;
+        }
+        replaceCurrent(chain[0]);
+        return;
+      }
+    }
+
+    // GC patterns
+    if (curr->type != Type::unreachable) {
+      // Testing for null, then testing a type, can be folded into a single
+      // test with the appropriate nullability:
+      //
+      //   is_null(x) ? 0 : ref.test_(ref [null] $T)(x) =>
+      //     ref.test_(ref $T)(x)
+      //   is_null(x) ? 1 : ref.test_(ref [null] $T)(x) =>
+      //     ref.test_(ref null $T)(x)
+      //
+      bool nullResult;
+      Expression *x, *y;
+      RefTest* test;
+      if (matches(curr->condition, refIsNull(any(&x))) &&
+          matches(curr->ifTrue, bval(&nullResult)) &&
+          matches(curr->ifFalse, refTest(&test, any(&y)))) {
+        if (curr->condition->type != Type::unreachable &&
+            test->type != Type::unreachable && x->type.isRef() &&
+            y->type.isRef()) {
+          // Ifs have their condition first, and selects have them later, so we
+          // must consider x and y differently depending on curr.
+          constexpr bool isIf = std::same_as<T, If>;
+          auto* first = isIf ? x : y;
+          auto* second = isIf ? y : x;
+          if (areConsecutiveInputsEqualAndFoldable(first, second)) {
+            test->ref = first;
+            test->castType =
+              test->castType.with(nullResult ? Nullable : NonNullable);
+            replaceCurrent(test);
+            return;
+          }
+        }
       }
     }
   }

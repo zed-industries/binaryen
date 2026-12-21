@@ -16,8 +16,8 @@ options-pinned.h
 
 # files related to building in-tree
 CMakeFiles
-*.cmake
-!src/tools/wasm2c/gen-wasm2c-templates.cmake
+cmake_install.cmake
+/test/gtest/CTestTestfile.cmake
 /CMakeCache.txt
 /Makefile
 /*.ninja
@@ -61,6 +61,7 @@ CMakeUserPresets.json
 .emsdk_version
 
 # files related to clangd cache
+.clangd
 .cache/*
 
 .venv/

@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="132-zed-$GITHUB_SHA"
+          version="134-zed-$GITHUB_SHA"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           flags=()
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -66,7 +66,7 @@ jobs:
               python3 -c 'from pathlib import Path; lines = Path("dependencies.txt").read_text().splitlines()[1:]; assert all(line.strip().startswith(("/usr/lib/", "/System/Library/")) for line in lines), lines'
             fi
           done
-          BINARYEN_ROOT="$PWD/$root" python3 -m unittest \
+          BINARYEN_BIN="$PWD/$root/bin" python3 -m unittest \
             test.unit.test_dwarf test.unit.test_dwarf_relocation test.unit.test_dwarf_locations
           printf '%s\n' "$GITHUB_SHA" > "$root/SOURCE_COMMIT"
           tar -czf "dist/$archive" "$root"
@@ -99,9 +99,9 @@ jobs:
           cd dist
           cat *.sha256 > SHA256SUMS
           sha256sum --check SHA256SUMS
-          tag="version_132-zed-$GITHUB_SHA"
+          tag="version_134-zed-$GITHUB_SHA"
           # Never replace previously published assets on a retry.
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "Binaryen 132 Zed ($GITHUB_SHA)" \
+            --target "$GITHUB_SHA" --title "Binaryen 134 Zed ($GITHUB_SHA)" \
             --notes "Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA. LLVM DWARF enabled; Binaryen statically linked. Linux x86_64 requires glibc 2.35 or newer; macOS ARM64 requires macOS 14 or newer. Verify checksums with SHA256SUMS and provenance with gh attestation verify --repo $GITHUB_REPOSITORY <archive>." \
             ./*.tar.gz ./*.sha256 SHA256SUMS

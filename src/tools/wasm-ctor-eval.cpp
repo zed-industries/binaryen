@@ -59,7 +59,7 @@ bool isNullableAndMutable(Expression* ref, Index fieldIndex) {
   // Find the field for the given reference, and check its properties.
   auto field = GCTypeUtils::getField(ref->type, fieldIndex);
   assert(field);
-  return field->type.isNullable() && field->mutable_ == Mutable;
+  return field->type.isNullableRef() && field->mutable_ == Mutable;
 }
 
 // The prefix for a recommendation, so it is aligned properly with the rest of
@@ -101,66 +101,37 @@ private:
   mutable std::unordered_map<ImportNames, Tag> importedTags;
 };
 
+// A sparse RuntimeTable used during ctor-eval. Unlike RealRuntimeTable, this
+// avoids eagerly allocating large tables and reports out-of-bounds accesses or
+// post-initialization writes via FailToEvalException instead of printing and
+// throwing TrapException.
 class EvallingRuntimeTable : public RuntimeTable {
 public:
-  // TODO: putting EvallingModuleRunner into its own header would allow us to
-  // take an EvallingModuleRunner as input here instead of passing functions.
-  EvallingRuntimeTable(Table table,
+  EvallingRuntimeTable(Literal initial,
+                       Table table,
                        const bool& instanceInitialized,
-                       const Module& wasm,
-                       std::function<Literal(Name, Type)> makeFuncData)
-    : RuntimeTable(table), instanceInitialized(instanceInitialized), wasm(wasm),
-      makeFuncData(std::move(makeFuncData)) {}
+                       const bool& inStart)
+    : RuntimeTable(table), initial(initial),
+      instanceInitialized(instanceInitialized), inStart(inStart) {}
 
   void set(Address i, Literal l) override {
-    if (instanceInitialized) {
+    if (instanceInitialized || inStart) {
       throw FailToEvalException("tableStore after init: TODO");
     }
+    if (i >= size()) {
+      throw FailToEvalException("trap: out of bounds table access");
+    }
+    entries.insert_or_assign(i.addr, l);
   }
 
   Literal get(Address index) const override {
-    // Look through the segments and find the value. Segments can overlap,
-    // so we want the last one.
-    Expression* value = nullptr;
-    for (auto& segment : wasm.elementSegments) {
-      if (segment->table != tableDefinition.name) {
-        continue;
-      }
-
-      Index start;
-      // look for the index in this segment. if it has a constant offset, we
-      // look in the proper range. if it instead gets a global, we rely on the
-      // fact that when not dynamically linking then the table is loaded at
-      // offset 0.
-      // TODO: This is an Emscripten-specific assumption. We can add an
-      // Emscripten-only mode and only make the assumption in that case.
-      if (auto* c = segment->offset->dynCast<Const>()) {
-        start = c->value.getInteger();
-      } else if (segment->offset->is<GlobalGet>()) {
-        start = 0;
-      } else {
-        // TODO: Handle extended consts.
-        // wasm spec only allows const and global.get there
-        WASM_UNREACHABLE("invalid expr type");
-      }
-      auto end = start + segment->data.size();
-      if (start <= index && index < end) {
-        value = segment->data[index - start];
-      }
+    if (index >= size()) {
+      throw FailToEvalException("trap: out of bounds table access");
     }
-
-    if (!value) {
-      // No segment had a value for this.
-      // TODO: Handle non-function tables.
-      return Literal::makeNull(HeapTypes::func);
+    if (auto it = entries.find(index.addr); it != entries.end()) {
+      return it->second;
     }
-    if (!Properties::isConstantExpression(value)) {
-      throw FailToEvalException("tableLoad of non-literal");
-    }
-    if (auto* r = value->dynCast<RefFunc>()) {
-      return makeFuncData(r->func, r->type);
-    }
-    return Properties::getLiteral(value);
+    return initial;
   }
 
   [[nodiscard]] virtual std::optional<Address> grow(Address delta,
@@ -174,9 +145,10 @@ public:
   }
 
 private:
+  Literal initial;
   const bool& instanceInitialized;
-  const Module& wasm;
-  const std::function<Literal(Name, Type)> makeFuncData;
+  const bool& inStart;
+  std::unordered_map<uint64_t, Literal> entries;
 };
 
 class EvallingModuleRunner : public ModuleRunnerBase<EvallingModuleRunner> {
@@ -191,14 +163,9 @@ public:
         externalInterface,
         std::make_shared<EvallingImportResolver>(),
         linkedInstances_,
-        // TODO: Only use EvallingRuntimeTable for table imports. We can use
-        // RealRuntimeTable for non-imported tables.
         [this, &instanceInitialized](Literal initial, Table table) {
           return std::make_unique<EvallingRuntimeTable>(
-            table,
-            instanceInitialized,
-            this->wasm,
-            [this](Name name, Type type) { return makeFuncData(name, type); });
+            initial, table, instanceInitialized, inStart);
         }) {}
 
   Flow visitGlobalGet(GlobalGet* curr) {
@@ -912,7 +879,6 @@ public:
     } else {
       // This is the first usage of this data. Generate a struct.new /
       // array.new for it.
-      auto& values = data->values;
       std::vector<Expression*> args;
 
       // The initial values for this allocation may themselves be GC
@@ -934,8 +900,8 @@ public:
         definingGlobals[data] = DefiningGlobalInfo{definingGlobalName, type};
       }
 
-      for (auto& value : values) {
-        auto* serialized = getSerialization(value);
+      for (size_t i = 0; i < value.getNumElements(); i++) {
+        auto* serialized = getSerialization(value.getElement(i));
         if (!serialized) {
           return nullptr;
         }
@@ -1218,26 +1184,29 @@ start_eval:
 
       if (flow.breakTo == RETURN_CALL_FLOW) {
         // The return-called function is stored in the last value.
-        func = wasm.getFunction(flow.values.back().getFunc());
+        auto* nextFunc = wasm.getFunction(flow.values.back().getFunc());
         flow.values.pop_back();
-        params = std::move(flow.values);
+        auto nextParams = std::move(flow.values);
 
         // Serialize the arguments for the new function and save the module
         // state in case we fail to eval the new function.
-        localExprs.clear();
-        for (auto& param : params) {
+        std::vector<Expression*> nextLocalExprs;
+        for (auto& param : nextParams) {
           auto* serialized = interface.getSerialization(param);
           if (!serialized) {
             break;
           }
-          localExprs.push_back(serialized);
+          nextLocalExprs.push_back(serialized);
         }
-        if (localExprs.size() < params.size()) {
+        if (nextLocalExprs.size() < nextParams.size()) {
           if (!quiet) {
             std::cout << "  ...stopping due to non-serializable param\n";
           }
           break;
         }
+        func = nextFunc;
+        params = std::move(nextParams);
+        localExprs = std::move(nextLocalExprs);
         interface.applyToModule();
         goto start_eval;
       }
@@ -1254,20 +1223,26 @@ start_eval:
       // of them, and leave it to the optimizer to remove redundant or
       // unnecessary operations. We just recompute the entire local
       // serialization sets from scratch each time here, for all locals.
-      localExprs.clear();
+      //
+      // Serialize into a new vector first and only update |localExprs| once
+      // all locals succeed: if serialization fails partway through, we must
+      // preserve the previous |localExprs|.
+      std::vector<Expression*> nextLocalExprs;
+      nextLocalExprs.reserve(func->getNumLocals());
       for (Index i = 0; i < func->getNumLocals(); i++) {
         auto* serialized = interface.getSerialization(scope.locals[i]);
         if (!serialized) {
           break;
         }
-        localExprs.push_back(serialized);
+        nextLocalExprs.push_back(serialized);
       }
-      if (localExprs.size() < func->getNumLocals()) {
+      if (nextLocalExprs.size() < func->getNumLocals()) {
         if (!quiet) {
           std::cout << "  ...stopping due to non-serializable local\n";
         }
         break;
       }
+      localExprs = std::move(nextLocalExprs);
       interface.applyToModule();
       successes++;
 
@@ -1327,17 +1302,21 @@ start_eval:
       auto* copyBody =
         builder.blockify(ExpressionManipulator::copy(func->body, wasm));
 
-      // Remove the items we've evalled.
-      for (Index i = 0; i < successes; i++) {
-        copyBody->list[i] = builder.makeNop();
-      }
-
-      // Put the local sets at the front of the function body.
-      auto* setsBlock = builder.makeBlock();
+      // Replace the items we've evalled with the local sets at the front of the
+      // function body. Skip uninitialized non-nullable locals, whose default
+      // null value in the interpreter is not a valid subtype of the local's
+      // type.
+      std::vector<Expression*> newList;
+      newList.reserve(localExprs.size() + copyBody->list.size() - successes);
       for (Index i = 0; i < localExprs.size(); ++i) {
-        setsBlock->list.push_back(builder.makeLocalSet(i, localExprs[i]));
+        if (Type::isSubType(localExprs[i]->type, func->getLocalType(i))) {
+          newList.push_back(builder.makeLocalSet(i, localExprs[i]));
+        }
       }
-      copyBody = builder.makeSequence(setsBlock, copyBody, copyBody->type);
+      newList.insert(newList.end(),
+                     copyBody->list.begin() + successes,
+                     copyBody->list.end());
+      copyBody->list.set(newList);
 
       // We may have return-called into a function with different parameter
       // types, but we ultimately need to export a function with the original

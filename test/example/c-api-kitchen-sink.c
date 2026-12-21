@@ -487,9 +487,9 @@ void test_core() {
                         temp15 = makeInt32(module, 110),
                         temp16 = makeInt64(module, 111);
   BinaryenExpressionRef externrefExpr =
-    BinaryenRefNull(module, BinaryenTypeNullExternref());
+    BinaryenRefNull(module, BinaryenHeapTypeNoext());
   BinaryenExpressionRef funcrefExpr =
-    BinaryenRefNull(module, BinaryenTypeNullFuncref());
+    BinaryenRefNull(module, BinaryenHeapTypeNofunc());
   funcrefExpr =
     BinaryenRefFunc(module, "kitchen()sinker", kitchenSinkerRefType);
   BinaryenExpressionRef i31refExpr =
@@ -1067,21 +1067,21 @@ void test_core() {
     BinaryenSelect(
       module,
       temp10,
-      BinaryenRefNull(module, BinaryenTypeNullFuncref()),
+      BinaryenRefNull(module, BinaryenHeapTypeNofunc()),
       BinaryenRefFunc(module, "kitchen()sinker", kitchenSinkerRefType)),
     // GC
     BinaryenRefEq(module,
-                  BinaryenRefNull(module, BinaryenTypeNullref()),
-                  BinaryenRefNull(module, BinaryenTypeNullref())),
+                  BinaryenRefNull(module, BinaryenHeapTypeNone()),
+                  BinaryenRefNull(module, BinaryenHeapTypeNone())),
     BinaryenRefAs(module,
                   BinaryenRefAsNonNull(),
-                  BinaryenRefNull(module, BinaryenTypeNullref())),
+                  BinaryenRefNull(module, BinaryenHeapTypeNone())),
     BinaryenRefAs(module,
                   BinaryenRefAsAnyConvertExtern(),
-                  BinaryenRefNull(module, BinaryenTypeNullExternref())),
+                  BinaryenRefNull(module, BinaryenHeapTypeNoext())),
     BinaryenRefAs(module,
                   BinaryenRefAsExternConvertAny(),
-                  BinaryenRefNull(module, BinaryenTypeNullref())),
+                  BinaryenRefNull(module, BinaryenHeapTypeNone())),
     // Exception handling
     BinaryenTry(module, NULL, tryBody, catchTags, 1, catchBodies, 2, NULL),
     // (try $try_outer
@@ -1110,6 +1110,26 @@ void test_core() {
                 nopCatchBody,
                 1,
                 NULL),
+    // (block $catch_all_dest
+    //   (try_table (catch_all $catch_all_dest)
+    //     (throw $a-tag (i32.const 0))
+    //   )
+    // )
+    BinaryenBlock(
+      module,
+      "catch_all_dest",
+      (BinaryenExpressionRef[]){BinaryenTryTable(
+        module,
+        BinaryenThrow(
+          module, "a-tag", (BinaryenExpressionRef[]){makeInt32(module, 0)}, 1),
+        (const char*[]){NULL},
+        (const char*[]){"catch_all_dest"},
+        (bool[]){false},
+        1)},
+      1,
+      BinaryenTypeNone()),
+    // (throw_ref (ref.null noexn))
+    BinaryenThrowRef(module, BinaryenRefNull(module, BinaryenHeapTypeNoexn())),
     // Atomics
     BinaryenAtomicStore(
       module,
@@ -1168,6 +1188,14 @@ void test_core() {
                       0,
                       BinaryenGlobalGet(module, "i32Struct-global", i32Struct),
                       makeInt32(module, 0)),
+    BinaryenStructWait(module,
+                       BinaryenGlobalGet(module, "i32Struct-global", i32Struct),
+                       0,
+                       makeInt32(module, 0),
+                       makeInt64(module, 0),
+                       BinaryenWaitqueueNew(module)),
+    BinaryenWaitqueueNotify(
+      module, BinaryenWaitqueueNew(module), makeInt32(module, 0)),
     BinaryenArrayNew(
       module, BinaryenTypeGetHeapType(i8Array), makeInt32(module, 3), 0),
     BinaryenArrayNew(module,
@@ -1362,7 +1390,7 @@ void test_core() {
     BinaryenArrayNew(module,
                      BinaryenTypeGetHeapType(funcArray),
                      makeInt32(module, 0),
-                     BinaryenRefNull(module, BinaryenTypeNullFuncref())));
+                     BinaryenRefNull(module, BinaryenHeapTypeNofunc())));
   BinaryenAddGlobal(
     module,
     "i32Struct-global",
@@ -1431,7 +1459,7 @@ void test_core() {
   BinaryenTableSizeSetTable(tablesize, table);
 
   BinaryenExpressionRef valueExpr =
-    BinaryenRefNull(module, BinaryenTypeNullFuncref());
+    BinaryenRefNull(module, BinaryenHeapTypeNofunc());
   BinaryenExpressionRef sizeExpr = makeInt32(module, 0);
   BinaryenExpressionRef growExpr =
     BinaryenTableGrow(module, "0", valueExpr, sizeExpr);

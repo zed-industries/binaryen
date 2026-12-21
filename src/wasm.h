@@ -27,12 +27,14 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <compare>
 #include <limits>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ir/import-names.h"
@@ -40,6 +42,7 @@
 #include "support/index.h"
 #include "support/mixed_arena.h"
 #include "support/name.h"
+#include "support/small_vector.h"
 #include "wasm-features.h"
 #include "wasm-type.h"
 
@@ -74,8 +77,6 @@ enum class MemoryOrder : uint8_t {
   AcqRel,
   SeqCst,
 };
-
-enum class IRProfile { Normal, Poppy };
 
 // Operators
 
@@ -624,6 +625,7 @@ enum StringNewOp {
   StringNewLossyUTF8Array,
   StringNewWTF16Array,
   StringNewFromCodePoint,
+  StringNewFromCharCode,
 };
 
 enum StringMeasureOp {
@@ -673,6 +675,9 @@ enum WideIntMulOp {
 
 class Expression {
 public:
+  // The type of the expression: its *output*, not necessarily its input(s)
+  Type type = Type::none;
+
   enum Id : uint8_t {
     InvalidId = 0,
     BlockId,
@@ -783,12 +788,15 @@ public:
     WideIntMulId,
     WaitqueueNewId,
     WaitqueueNotifyId,
+    PublishId,
     NumExpressionIds
   };
-  Id _id;
 
-  // the type of the expression: its *output*, not necessarily its input(s)
-  Type type = Type::none;
+  // Placing this *after* the Type allows tail-padding reuse on some ABIs: the
+  // ID is only 1 byte, leaving lots of padding on 64-bit systems, which
+  // derived classes can sometimes reuse (if they have a suitable field up
+  // front; the classes below are sorted to optimize that).
+  Id _id;
 
   Expression(Id id) : _id(id) {}
 
@@ -804,32 +812,32 @@ public:
   void finalize() {}
 
   template<class T> bool is() const {
-    static_assert(std::is_base_of<Expression, T>::value,
+    static_assert(std::is_base_of_v<Expression, T>,
                   "Expression is not a base of destination type T");
     return int(_id) == int(T::SpecificId);
   }
 
   template<class T> T* dynCast() {
-    static_assert(std::is_base_of<Expression, T>::value,
+    static_assert(std::is_base_of_v<Expression, T>,
                   "Expression is not a base of destination type T");
     return int(_id) == int(T::SpecificId) ? (T*)this : nullptr;
   }
 
   template<class T> const T* dynCast() const {
-    static_assert(std::is_base_of<Expression, T>::value,
+    static_assert(std::is_base_of_v<Expression, T>,
                   "Expression is not a base of destination type T");
     return int(_id) == int(T::SpecificId) ? (const T*)this : nullptr;
   }
 
   template<class T> T* cast() {
-    static_assert(std::is_base_of<Expression, T>::value,
+    static_assert(std::is_base_of_v<Expression, T>,
                   "Expression is not a base of destination type T");
     assert(int(_id) == int(T::SpecificId));
     return (T*)this;
   }
 
   template<class T> const T* cast() const {
-    static_assert(std::is_base_of<Expression, T>::value,
+    static_assert(std::is_base_of_v<Expression, T>,
                   "Expression is not a base of destination type T");
     assert(int(_id) == int(T::SpecificId));
     return (const T*)this;
@@ -947,9 +955,9 @@ class Call : public SpecificExpression<Expression::CallId> {
 public:
   Call(MixedArena& allocator) : operands(allocator) {}
 
+  bool isReturn = false;
   ExpressionList operands;
   Name target;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -957,11 +965,12 @@ public:
 class CallIndirect : public SpecificExpression<Expression::CallIndirectId> {
 public:
   CallIndirect(MixedArena& allocator) : operands(allocator) {}
+
+  bool isReturn = false;
   HeapType heapType;
   ExpressionList operands;
   Expression* target;
   Name table;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -1015,11 +1024,12 @@ public:
 
   uint8_t bytes;
   bool signed_ = false;
+  MemoryOrder order = MemoryOrder::Unordered;
+
   Address offset;
   Address align;
   Expression* ptr;
   Name memory;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1034,13 +1044,14 @@ public:
   Store(MixedArena& allocator) : Store() {}
 
   uint8_t bytes;
+  MemoryOrder order = MemoryOrder::Unordered;
+
   Address offset;
   Address align;
   Expression* ptr;
   Expression* value;
   Type valueType;
   Name memory;
-  MemoryOrder order;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1053,12 +1064,12 @@ public:
   AtomicRMW(MixedArena& allocator) : AtomicRMW() {}
 
   AtomicRMWOp op;
+  MemoryOrder order = MemoryOrder::SeqCst;
   uint8_t bytes;
   Address offset;
   Expression* ptr;
   Expression* value;
   Name memory;
-  MemoryOrder order = MemoryOrder::SeqCst;
 
   void finalize();
 };
@@ -1069,12 +1080,12 @@ public:
   AtomicCmpxchg(MixedArena& allocator) : AtomicCmpxchg() {}
 
   uint8_t bytes;
+  MemoryOrder order = MemoryOrder::SeqCst;
   Address offset;
   Expression* ptr;
   Expression* expected;
   Expression* replacement;
   Name memory;
-  MemoryOrder order = MemoryOrder::SeqCst;
 
   void finalize();
 };
@@ -1126,9 +1137,9 @@ public:
   SIMDExtract() = default;
   SIMDExtract(MixedArena& allocator) : SIMDExtract() {}
 
+  uint8_t index;
   SIMDExtractOp op;
   Expression* vec;
-  uint8_t index;
 
   void finalize();
 };
@@ -1138,9 +1149,9 @@ public:
   SIMDReplace() = default;
   SIMDReplace(MixedArena& allocator) : SIMDReplace() {}
 
+  uint8_t index;
   SIMDReplaceOp op;
   Expression* vec;
-  uint8_t index;
   Expression* value;
 
   void finalize();
@@ -1634,8 +1645,8 @@ public:
   TupleExtract() = default;
   TupleExtract(MixedArena& allocator) {}
 
-  Expression* tuple;
   Index index;
+  Expression* tuple;
 
   void finalize();
 };
@@ -1655,8 +1666,8 @@ public:
   I31Get() = default;
   I31Get(MixedArena& allocator) {}
 
-  Expression* i31;
   bool signed_ = false;
+  Expression* i31;
 
   void finalize();
 };
@@ -1664,9 +1675,10 @@ public:
 class CallRef : public SpecificExpression<Expression::CallRefId> {
 public:
   CallRef(MixedArena& allocator) : operands(allocator) {}
+
+  bool isReturn = false;
   ExpressionList operands;
   Expression* target;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -1754,11 +1766,11 @@ public:
   StructGet() = default;
   StructGet(MixedArena& allocator) {}
 
-  Index index;
-  Expression* ref;
   // Packed fields have a sign.
   bool signed_ = false;
   MemoryOrder order = MemoryOrder::Unordered;
+  Index index;
+  Expression* ref;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1770,10 +1782,10 @@ public:
   StructSet() = default;
   StructSet(MixedArena& allocator) {}
 
+  MemoryOrder order = MemoryOrder::Unordered;
   Index index;
   Expression* ref;
   Expression* value;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1786,10 +1798,10 @@ public:
   StructRMW(MixedArena& allocator) {}
 
   AtomicRMWOp op;
+  MemoryOrder order;
   Index index;
   Expression* ref;
   Expression* value;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -1799,11 +1811,11 @@ public:
   StructCmpxchg() = default;
   StructCmpxchg(MixedArena& allocator) {}
 
+  MemoryOrder order;
   Index index;
   Expression* ref;
   Expression* expected;
   Expression* replacement;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -1838,6 +1850,16 @@ public:
 
   Expression* waitqueue;
   Expression* count;
+
+  void finalize();
+};
+
+class Publish : public SpecificExpression<Expression::PublishId> {
+public:
+  Publish() = default;
+  Publish(MixedArena& allocator) : Publish() {}
+
+  Expression* ref;
 
   void finalize();
 };
@@ -1896,11 +1918,11 @@ public:
   ArrayGet() = default;
   ArrayGet(MixedArena& allocator) {}
 
-  Expression* ref;
-  Expression* index;
   // Packed fields have a sign.
   bool signed_ = false;
   MemoryOrder order = MemoryOrder::Unordered;
+  Expression* ref;
+  Expression* index;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1912,10 +1934,10 @@ public:
   ArraySet() = default;
   ArraySet(MixedArena& allocator) {}
 
+  MemoryOrder order = MemoryOrder::Unordered;
   Expression* ref;
   Expression* index;
   Expression* value;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -2022,11 +2044,11 @@ public:
   ArrayRMW() = default;
   ArrayRMW(MixedArena& allocator) {}
 
+  MemoryOrder order;
   AtomicRMWOp op;
   Expression* ref;
   Expression* index;
   Expression* value;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -2036,11 +2058,11 @@ public:
   ArrayCmpxchg() = default;
   ArrayCmpxchg(MixedArena& allocator) {}
 
+  MemoryOrder order;
   Expression* ref;
   Expression* index;
   Expression* expected;
   Expression* replacement;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -2400,6 +2422,10 @@ struct CodeAnnotation {
   // to keep size small, and tell VMs to inline at runtime.)
   std::optional<uint8_t> toolchainInline;
 
+  // A function or call that does not return: it may trap, throw an exception,
+  // or loop infinitely, etc., so execution does not continue after the call.
+  bool noReturn = false;
+
   bool operator==(const CodeAnnotation& other) const {
     return equalOnSemanticsPreserving(other) && equalOnSemanticsAltering(other);
   }
@@ -2413,7 +2439,8 @@ struct CodeAnnotation {
   // Compares annotations that *do* alter semantics.
   bool equalOnSemanticsAltering(const CodeAnnotation& other) const {
     return removableIfUnused == other.removableIfUnused &&
-           jsCalled == other.jsCalled && idempotent == other.idempotent;
+           jsCalled == other.jsCalled && idempotent == other.idempotent &&
+           noReturn == other.noReturn;
   }
 
   // Checks if no annotation is actually set.
@@ -2424,7 +2451,6 @@ class Function : public Importable {
 public:
   // A non-nullable reference to a function type. Exact for defined functions.
   Type type = Type(Signature(), NonNullable, Exact);
-  IRProfile profile = IRProfile::Normal;
   std::vector<Type> vars; // non-param locals
 
   // The body of the function
@@ -2434,37 +2460,38 @@ public:
   std::unordered_map<Index, Name> localNames;
   std::unordered_map<Name, Index> localIndices;
 
+  // The label names in this function that were given explicitly - in the text
+  // format, in the binary name section, or through the C API - as opposed to
+  // the ones we generated ourselves. Only these are worth writing out to the
+  // name section. Label names are unique inside a function, so this keeps
+  // identifying the right labels even as optimizations replace the expressions
+  // that carry them. A name in here may no longer exist in the body, which is
+  // harmless.
+  std::unordered_set<Name> explicitLabelNames;
+
   // Source maps debugging info: map expression nodes to their file, line, col,
   // symbol name.
   struct DebugLocation {
-    BinaryLocation fileIndex = -1, lineNumber = -1, columnNumber = -1;
+    BinaryLocation fileIndex = BinaryLocation(-1),
+                   lineNumber = BinaryLocation(-1),
+                   columnNumber = BinaryLocation(-1);
     std::optional<BinaryLocation> symbolNameIndex;
-    bool operator==(const DebugLocation& other) const {
-      return fileIndex == other.fileIndex && lineNumber == other.lineNumber &&
-             columnNumber == other.columnNumber &&
-             symbolNameIndex == other.symbolNameIndex;
-    }
-    bool operator!=(const DebugLocation& other) const {
-      return !(*this == other);
-    }
-    bool operator<(const DebugLocation& other) const {
-      return fileIndex != other.fileIndex     ? fileIndex < other.fileIndex
-             : lineNumber != other.lineNumber ? lineNumber < other.lineNumber
-             : columnNumber != other.columnNumber
-               ? columnNumber < other.columnNumber
-               : symbolNameIndex < other.symbolNameIndex;
-    }
+    auto operator<=>(const DebugLocation& other) const = default;
     void dump() const {
       std::cerr << (symbolNameIndex ? symbolNameIndex.value() : -1) << " @ "
                 << fileIndex << ":" << lineNumber << ":" << columnNumber
                 << "\n";
     }
   };
-  // One can explicitly set the debug location of an expression to
-  // nullopt to stop the propagation of debug locations.
-  std::unordered_map<Expression*, std::optional<DebugLocation>> debugLocations;
-  std::optional<DebugLocation> prologLocation;
-  std::optional<DebugLocation> epilogLocation;
+  // DebugLocations holds the source location stack for an expression, ordered
+  // from outermost caller to innermost inlined frame (a single element for
+  // non-inlined code, or multiple elements when inlined). One can explicitly
+  // set the debug location of an expression to an empty vector to stop the
+  // propagation of debug locations.
+  using DebugLocations = SmallVector<DebugLocation, 1>;
+  std::unordered_map<Expression*, DebugLocations> debugLocations;
+  DebugLocations prologLocation;
+  DebugLocations epilogLocation;
 
   // General debugging info support: track instructions and the function itself.
   std::unordered_map<Expression*, BinaryLocations::Span> expressionLocations;

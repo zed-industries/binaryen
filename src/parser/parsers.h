@@ -17,6 +17,8 @@
 #ifndef parser_parsers_h
 #define parser_parsers_h
 
+#include <bit>
+
 #include "common.h"
 #include "contexts.h"
 #include "lexer.h"
@@ -154,6 +156,8 @@ Result<>
 makeAtomicFence(Ctx&, Index, const std::vector<Annotation>&, MemoryOrder);
 template<typename Ctx>
 Result<> makePause(Ctx&, Index, const std::vector<Annotation>&);
+template<typename Ctx>
+Result<> makePublish(Ctx&, Index, const std::vector<Annotation>&);
 template<typename Ctx>
 Result<> makeSIMDExtract(
   Ctx&, Index, const std::vector<Annotation>&, SIMDExtractOp op, size_t lanes);
@@ -854,7 +858,7 @@ template<typename Ctx> MaybeResult<uint8_t> mempagesize(Ctx& ctx) {
     return ctx.in.err("expected page size");
   }
 
-  if (!Bits::isPowerOf2(*pageSize)) {
+  if (!std::has_single_bit(*pageSize)) {
     return ctx.in.err("page size must be a power of two");
   }
 
@@ -862,7 +866,9 @@ template<typename Ctx> MaybeResult<uint8_t> mempagesize(Ctx& ctx) {
     return ctx.in.err("expected end of mempagesize");
   }
 
-  uint8_t pageSizeLog2 = (uint8_t)Bits::ceilLog2(*pageSize);
+  // N.B. This is only correct because we already checked that there is a single
+  // bit.
+  uint8_t pageSizeLog2 = (uint8_t)std::countr_zero(*pageSize);
 
   if (pageSizeLog2 != 0 && pageSizeLog2 != Memory::kDefaultPageSizeLog2) {
     return ctx.in.err("memory page size can only be 1 or 64 KiB");
@@ -1993,6 +1999,12 @@ template<typename Ctx>
 Result<>
 makePause(Ctx& ctx, Index pos, const std::vector<Annotation>& annotations) {
   return ctx.makePause(pos, annotations);
+}
+
+template<typename Ctx>
+Result<>
+makePublish(Ctx& ctx, Index pos, const std::vector<Annotation>& annotations) {
+  return ctx.makePublish(pos, annotations);
 }
 
 template<typename Ctx>

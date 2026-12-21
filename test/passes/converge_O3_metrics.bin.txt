@@ -1,7 +1,7 @@
 Metrics
 total
  [exports]      : 2       
- [funcs]        : 6       
+ [funcs]        : 7       
  [globals]      : 1       
  [imports]      : 3       
  [memories]     : 0       
@@ -9,23 +9,24 @@ total
  [table-data]   : 429     
  [tables]       : 0       
  [tags]         : 0       
- [total]        : 551     
+ [total]        : 549     
  [vars]         : 2       
- Binary         : 12      
- Block          : 6       
- Break          : 3       
- Call           : 1       
- CallIndirect   : 4       
- Const          : 46      
- Drop           : 3       
+ Binary         : 11      
+ Block          : 4       
+ Break          : 1       
+ Call           : 3       
+ CallIndirect   : 3       
+ Const          : 43      
+ Drop           : 5       
  GlobalSet      : 1       
  If             : 2       
- Load           : 16      
- LocalGet       : 16      
+ Load           : 15      
+ LocalGet       : 19      
  LocalSet       : 6       
  Loop           : 1       
  RefFunc        : 429     
  Store          : 5       
+ Unary          : 1       
 (module
  (type $0 (func (param i32 i32 i32) (result i32)))
  (type $1 (func (param i32 i32) (result i32)))
@@ -51,6 +52,22 @@ total
   (i32.const 0)
  )
  (func $_malloc (param $0 i32) (result i32)
+  (i32.const 0)
+ )
+ (func $_fwrite (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
+  (drop
+   (call_indirect (type $0)
+    (i32.const 0)
+    (local.get $0)
+    (local.get $1)
+    (i32.add
+     (i32.load offset=36
+      (local.get $2)
+     )
+     (i32.const 8)
+    )
+   )
+  )
   (i32.const 0)
  )
  (func $_main (result i32)
@@ -94,63 +111,58 @@ total
     )
    )
    (then
-    (block $block
-     (br_if $block
-      (call_indirect (type $0)
-       (local.get $1)
-       (i32.const 10888)
-       (local.get $0)
-       (i32.add
-        (i32.load offset=48
-         (i32.load
-          (local.get $1)
-         )
+    (drop
+     (call_indirect (type $0)
+      (local.get $1)
+      (i32.const 10888)
+      (local.get $0)
+      (i32.add
+       (i32.load offset=48
+        (i32.load
+         (local.get $1)
         )
-        (i32.const 8)
        )
+       (i32.const 8)
       )
      )
     )
    )
   )
-  (block $block0
-   (br_if $block0
-    (if (result i32)
-     (i32.load
-      (i32.add
-       (local.tee $0
-        (i32.load
-         (i32.add
-          (i32.load
-           (i32.sub
-            (i32.load
-             (i32.const 18100)
-            )
-            (i32.const 12)
-           )
-          )
-          (i32.const 18124)
-         )
-        )
-       )
-       (i32.const 24)
-      )
-     )
-     (then
-      (i32.const 0)
-     )
-     (else
-      (call_indirect (type $1)
-       (local.get $0)
-       (i32.const 10)
-       (i32.add
-        (i32.load offset=52
+  (if
+   (i32.eqz
+    (i32.load
+     (i32.add
+      (local.tee $0
+       (i32.load
+        (i32.add
          (i32.load
-          (local.get $0)
+          (i32.sub
+           (i32.load
+            (i32.const 18100)
+           )
+           (i32.const 12)
+          )
          )
+         (i32.const 18124)
         )
-        (i32.const 422)
        )
+      )
+      (i32.const 24)
+     )
+    )
+   )
+   (then
+    (drop
+     (call_indirect (type $1)
+      (local.get $0)
+      (i32.const 10)
+      (i32.add
+       (i32.load offset=52
+        (i32.load
+         (local.get $0)
+        )
+       )
+       (i32.const 422)
       )
      )
     )
@@ -194,48 +206,33 @@ total
    (local.get $1)
   )
   (drop
-   (call_indirect (type $0)
-    (i32.const 0)
+   (call $_fwrite
     (i32.const 0)
     (i32.const 1)
-    (i32.add
-     (i32.load offset=36
-      (i32.load
-       (i32.add
-        (local.get $0)
-        (i32.const 32)
-       )
-      )
+    (i32.load
+     (i32.add
+      (local.get $0)
+      (i32.const 32)
      )
-     (i32.const 8)
     )
    )
   )
   (i32.const 0)
  )
  (func $__ZNSt3__211__stdoutbufIcE6xsputnEPKci (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
-  (drop
-   (call_indirect (type $0)
-    (i32.const 0)
-    (local.get $1)
-    (local.get $2)
-    (i32.add
-     (i32.load offset=36
-      (i32.load offset=32
-       (local.get $0)
-      )
-     )
-     (i32.const 8)
-    )
+  (call $_fwrite
+   (local.get $1)
+   (local.get $2)
+   (i32.load offset=32
+    (local.get $0)
    )
   )
-  (i32.const 0)
  )
 )
 Metrics
 total
  [exports]      : 2       
- [funcs]        : 6       
+ [funcs]        : 7       
  [globals]      : 0             -1
  [imports]      : 3       
  [memories]     : 0       
@@ -243,22 +240,23 @@ total
  [table-data]   : 429     
  [tables]       : 0       
  [tags]         : 0       
- [total]        : 547           -4
+ [total]        : 545           -4
  [vars]         : 2       
- Binary         : 12      
- Block          : 6       
- Break          : 3       
- Call           : 1       
- CallIndirect   : 4       
- Const          : 46      
- Drop           : 3       
+ Binary         : 11      
+ Block          : 4       
+ Break          : 1       
+ Call           : 3       
+ CallIndirect   : 3       
+ Const          : 43      
+ Drop           : 5       
  If             : 2       
- Load           : 16      
- LocalGet       : 14            -2
+ Load           : 15      
+ LocalGet       : 17            -2
  LocalSet       : 5             -1
  Loop           : 1       
  RefFunc        : 429     
  Store          : 5       
+ Unary          : 1       
 (module
  (type $0 (func (param i32 i32 i32) (result i32)))
  (type $1 (func (param i32 i32) (result i32)))
@@ -283,6 +281,22 @@ total
   (i32.const 0)
  )
  (func $_malloc (param $0 i32) (result i32)
+  (i32.const 0)
+ )
+ (func $_fwrite (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
+  (drop
+   (call_indirect (type $0)
+    (i32.const 0)
+    (local.get $0)
+    (local.get $1)
+    (i32.add
+     (i32.load offset=36
+      (local.get $2)
+     )
+     (i32.const 8)
+    )
+   )
+  )
   (i32.const 0)
  )
  (func $_main (result i32)
@@ -326,63 +340,58 @@ total
     )
    )
    (then
-    (block $block
-     (br_if $block
-      (call_indirect (type $0)
-       (local.get $1)
-       (i32.const 10888)
-       (local.get $0)
-       (i32.add
-        (i32.load offset=48
-         (i32.load
-          (local.get $1)
-         )
+    (drop
+     (call_indirect (type $0)
+      (local.get $1)
+      (i32.const 10888)
+      (local.get $0)
+      (i32.add
+       (i32.load offset=48
+        (i32.load
+         (local.get $1)
         )
-        (i32.const 8)
        )
+       (i32.const 8)
       )
      )
     )
    )
   )
-  (block $block0
-   (br_if $block0
-    (if (result i32)
-     (i32.load
-      (i32.add
-       (local.tee $0
-        (i32.load
-         (i32.add
-          (i32.load
-           (i32.sub
-            (i32.load
-             (i32.const 18100)
-            )
-            (i32.const 12)
-           )
-          )
-          (i32.const 18124)
-         )
-        )
-       )
-       (i32.const 24)
-      )
-     )
-     (then
-      (i32.const 0)
-     )
-     (else
-      (call_indirect (type $1)
-       (local.get $0)
-       (i32.const 10)
-       (i32.add
-        (i32.load offset=52
+  (if
+   (i32.eqz
+    (i32.load
+     (i32.add
+      (local.tee $0
+       (i32.load
+        (i32.add
          (i32.load
-          (local.get $0)
+          (i32.sub
+           (i32.load
+            (i32.const 18100)
+           )
+           (i32.const 12)
+          )
          )
+         (i32.const 18124)
         )
-        (i32.const 422)
        )
+      )
+      (i32.const 24)
+     )
+    )
+   )
+   (then
+    (drop
+     (call_indirect (type $1)
+      (local.get $0)
+      (i32.const 10)
+      (i32.add
+       (i32.load offset=52
+        (i32.load
+         (local.get $0)
+        )
+       )
+       (i32.const 422)
       )
      )
     )
@@ -421,48 +430,33 @@ total
    (local.get $1)
   )
   (drop
-   (call_indirect (type $0)
-    (i32.const 0)
+   (call $_fwrite
     (i32.const 0)
     (i32.const 1)
-    (i32.add
-     (i32.load offset=36
-      (i32.load
-       (i32.add
-        (local.get $0)
-        (i32.const 32)
-       )
-      )
+    (i32.load
+     (i32.add
+      (local.get $0)
+      (i32.const 32)
      )
-     (i32.const 8)
     )
    )
   )
   (i32.const 0)
  )
  (func $__ZNSt3__211__stdoutbufIcE6xsputnEPKci (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
-  (drop
-   (call_indirect (type $0)
-    (i32.const 0)
-    (local.get $1)
-    (local.get $2)
-    (i32.add
-     (i32.load offset=36
-      (i32.load offset=32
-       (local.get $0)
-      )
-     )
-     (i32.const 8)
-    )
+  (call $_fwrite
+   (local.get $1)
+   (local.get $2)
+   (i32.load offset=32
+    (local.get $0)
    )
   )
-  (i32.const 0)
  )
 )
 Metrics
 total
  [exports]      : 2       
- [funcs]        : 6       
+ [funcs]        : 7       
  [globals]      : 0       
  [imports]      : 3       
  [memories]     : 0       
@@ -470,22 +464,23 @@ total
  [table-data]   : 429     
  [tables]       : 0       
  [tags]         : 0       
- [total]        : 547     
+ [total]        : 545     
  [vars]         : 2       
- Binary         : 12      
- Block          : 6       
- Break          : 3       
- Call           : 1       
- CallIndirect   : 4       
- Const          : 46      
- Drop           : 3       
+ Binary         : 11      
+ Block          : 4       
+ Break          : 1       
+ Call           : 3       
+ CallIndirect   : 3       
+ Const          : 43      
+ Drop           : 5       
  If             : 2       
- Load           : 16      
- LocalGet       : 14      
+ Load           : 15      
+ LocalGet       : 17      
  LocalSet       : 5       
  Loop           : 1       
  RefFunc        : 429     
  Store          : 5       
+ Unary          : 1       
 (module
  (type $0 (func (param i32 i32 i32) (result i32)))
  (type $1 (func (param i32 i32) (result i32)))
@@ -510,6 +505,22 @@ total
   (i32.const 0)
  )
  (func $_malloc (param $0 i32) (result i32)
+  (i32.const 0)
+ )
+ (func $_fwrite (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
+  (drop
+   (call_indirect (type $0)
+    (i32.const 0)
+    (local.get $0)
+    (local.get $1)
+    (i32.add
+     (i32.load offset=36
+      (local.get $2)
+     )
+     (i32.const 8)
+    )
+   )
+  )
   (i32.const 0)
  )
  (func $_main (result i32)
@@ -553,63 +564,58 @@ total
     )
    )
    (then
-    (block $block
-     (br_if $block
-      (call_indirect (type $0)
-       (local.get $1)
-       (i32.const 10888)
-       (local.get $0)
-       (i32.add
-        (i32.load offset=48
-         (i32.load
-          (local.get $1)
-         )
+    (drop
+     (call_indirect (type $0)
+      (local.get $1)
+      (i32.const 10888)
+      (local.get $0)
+      (i32.add
+       (i32.load offset=48
+        (i32.load
+         (local.get $1)
         )
-        (i32.const 8)
        )
+       (i32.const 8)
       )
      )
     )
    )
   )
-  (block $block0
-   (br_if $block0
-    (if (result i32)
-     (i32.load
-      (i32.add
-       (local.tee $0
-        (i32.load
-         (i32.add
-          (i32.load
-           (i32.sub
-            (i32.load
-             (i32.const 18100)
-            )
-            (i32.const 12)
-           )
-          )
-          (i32.const 18124)
-         )
-        )
-       )
-       (i32.const 24)
-      )
-     )
-     (then
-      (i32.const 0)
-     )
-     (else
-      (call_indirect (type $1)
-       (local.get $0)
-       (i32.const 10)
-       (i32.add
-        (i32.load offset=52
+  (if
+   (i32.eqz
+    (i32.load
+     (i32.add
+      (local.tee $0
+       (i32.load
+        (i32.add
          (i32.load
-          (local.get $0)
+          (i32.sub
+           (i32.load
+            (i32.const 18100)
+           )
+           (i32.const 12)
+          )
          )
+         (i32.const 18124)
         )
-        (i32.const 422)
        )
+      )
+      (i32.const 24)
+     )
+    )
+   )
+   (then
+    (drop
+     (call_indirect (type $1)
+      (local.get $0)
+      (i32.const 10)
+      (i32.add
+       (i32.load offset=52
+        (i32.load
+         (local.get $0)
+        )
+       )
+       (i32.const 422)
       )
      )
     )
@@ -648,41 +654,26 @@ total
    (local.get $1)
   )
   (drop
-   (call_indirect (type $0)
-    (i32.const 0)
+   (call $_fwrite
     (i32.const 0)
     (i32.const 1)
-    (i32.add
-     (i32.load offset=36
-      (i32.load
-       (i32.add
-        (local.get $0)
-        (i32.const 32)
-       )
-      )
+    (i32.load
+     (i32.add
+      (local.get $0)
+      (i32.const 32)
      )
-     (i32.const 8)
     )
    )
   )
   (i32.const 0)
  )
  (func $__ZNSt3__211__stdoutbufIcE6xsputnEPKci (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
-  (drop
-   (call_indirect (type $0)
-    (i32.const 0)
-    (local.get $1)
-    (local.get $2)
-    (i32.add
-     (i32.load offset=36
-      (i32.load offset=32
-       (local.get $0)
-      )
-     )
-     (i32.const 8)
-    )
+  (call $_fwrite
+   (local.get $1)
+   (local.get $2)
+   (i32.load offset=32
+    (local.get $0)
    )
   )
-  (i32.const 0)
  )
 )

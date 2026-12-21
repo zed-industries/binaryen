@@ -3,7 +3,7 @@
 ;; RUN: wasm-opt %s --constraint-analysis -all -S -o - | filecheck %s
 
 (module
-  ;; CHECK:      (import "a" "b" (func $import (type $1) (result i32)))
+  ;; CHECK:      (import "a" "b" (func $import (type $3) (result i32)))
   (import "a" "b" (func $import (result i32)))
 
   ;; CHECK:      (func $infinite-loop (type $0)
@@ -61,6 +61,51 @@
       (br_if $loop
         (local.get $x)
       )
+    )
+  )
+
+  ;; CHECK:      (func $infinite-loop-with-branch (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (if
+  ;; CHECK-NEXT:    (i32.gt_s
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (then
+  ;; CHECK-NEXT:     (nop)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (local.set $x
+  ;; CHECK-NEXT:    (i32.add
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (br $loop)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $infinite-loop-with-branch
+    (local $x i32)
+    ;; An infinite loop that *looks* like it might not be infinite. We have a
+    ;; branch with a loop-like condition, but it is just a nop.
+    (loop $loop
+      (if
+        (i32.gt_s
+          (local.get $x)
+          (i32.const 0)
+       )
+       (then
+         (nop)
+       )
+      )
+      (local.set $x
+        (i32.add
+          (local.get $x)
+          (i32.const 1)
+        )
+      )
+      (br $loop)
     )
   )
 
@@ -208,7 +253,7 @@
     )
   )
 
-  ;; CHECK:      (func $bound-nonconstant-no (type $2) (param $p i32)
+  ;; CHECK:      (func $bound-nonconstant-no (type $1) (param $p i32)
   ;; CHECK-NEXT:  (local $x i32)
   ;; CHECK-NEXT:  (loop $loop
   ;; CHECK-NEXT:   (drop
@@ -665,7 +710,7 @@
             (br $out)
           )
         )
-        ;; x > 0 && x <= 100 here (but we need loops mode to get both).
+        ;; x > 0 && x <= 100 here.
         (drop
           (i32.gt_u
             (local.get $x)
@@ -780,6 +825,1538 @@
           )
         )
         (br $loop)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $while-nonconstant (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (block $out
+  ;; CHECK-NEXT:   (loop $loop
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.ge_s
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (local.get $len)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (br $out)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (local.set $x
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (br $loop)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $while-nonconstant (param $len i32)
+    ;; A while loop whose upper bound is a local and not a constant.
+    (local $x i32)
+    (block $out
+      (loop $loop
+        (if
+          (i32.ge_s
+            (local.get $x)
+            (local.get $len)
+          )
+          (then
+            (br $out)
+          )
+        )
+        ;; We can infer both of these to be 1.
+        (drop
+          (i32.lt_s
+            (local.get $x)
+            (local.get $len)
+          )
+        )
+        (drop
+          (i32.ge_s
+            (local.get $x)
+            (i32.const 0)
+          )
+        )
+        (local.set $x
+          (i32.add
+            (local.get $x)
+            (i32.const 1)
+          )
+        )
+        (br $loop)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $while-nonconstant-unsigned (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (block $out
+  ;; CHECK-NEXT:   (loop $loop
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.ge_u
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (local.get $len)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (br $out)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (local.set $x
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (br $loop)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $while-nonconstant-unsigned (param $len i32)
+    ;; As above, but unsigned.
+    (local $x i32)
+    (block $out
+      (loop $loop
+        (if
+          (i32.ge_u
+            (local.get $x)
+            (local.get $len)
+          )
+          (then
+            (br $out)
+          )
+        )
+        ;; We can infer both of these to be 1.
+        (drop
+          (i32.lt_u
+            (local.get $x)
+            (local.get $len)
+          )
+        )
+        (drop
+          (i32.ge_u
+            (local.get $x)
+            (i32.const 0)
+          )
+        )
+        (local.set $x
+          (i32.add
+            (local.get $x)
+            (i32.const 1)
+          )
+        )
+        (br $loop)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $do-nonconstant (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.lt_s
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:    (local.get $len)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (loop $loop
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (local.set $x
+  ;; CHECK-NEXT:      (i32.add
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (br_if $loop
+  ;; CHECK-NEXT:      (i32.lt_s
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (local.get $len)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $do-nonconstant (param $len i32)
+    ;; A do loop whose upper bound is a local and not a constant. The loop must
+    ;; be entered only if at least one iteration would run.
+    (local $x i32)
+    (if
+      (i32.lt_s
+        (local.get $x)
+        (local.get $len)
+      )
+      (then
+        (loop $loop
+          ;; We can infer both of these to be 1.
+          (drop
+            (i32.lt_s
+              (local.get $x)
+              (local.get $len)
+            )
+          )
+          (drop
+            (i32.ge_s
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (local.set $x
+            (i32.add
+              (local.get $x)
+              (i32.const 1)
+            )
+          )
+          (br_if $loop
+            (i32.lt_s
+              (local.get $x)
+              (local.get $len)
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $do-nonconstant-unsigned (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.lt_u
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:    (local.get $len)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (loop $loop
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (local.set $x
+  ;; CHECK-NEXT:      (i32.add
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (br_if $loop
+  ;; CHECK-NEXT:      (i32.lt_u
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (local.get $len)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $do-nonconstant-unsigned (param $len i32)
+    ;; As above, but unsigned.
+    (local $x i32)
+    (if
+      (i32.lt_u
+        (local.get $x)
+        (local.get $len)
+      )
+      (then
+        (loop $loop
+          ;; We can infer both of these to be 1.
+          (drop
+            (i32.lt_u
+              (local.get $x)
+              (local.get $len)
+            )
+          )
+          (drop
+            (i32.ge_u
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (local.set $x
+            (i32.add
+              (local.get $x)
+              (i32.const 1)
+            )
+          )
+          (br_if $loop
+            (i32.lt_u
+              (local.get $x)
+              (local.get $len)
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $nested (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $i i32)
+  ;; CHECK-NEXT:  (local $j i32)
+  ;; CHECK-NEXT:  (block $out
+  ;; CHECK-NEXT:   (loop $outer
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.ge_s
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (local.get $len)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (br $out)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (local.set $i
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (block $in
+  ;; CHECK-NEXT:     (local.set $j
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (loop $inner
+  ;; CHECK-NEXT:      (if
+  ;; CHECK-NEXT:       (i32.ge_s
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (local.get $i)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:       (then
+  ;; CHECK-NEXT:        (br $in)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (local.set $j
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (br $inner)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (br $outer)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $nested (param $len i32)
+    (local $i i32)
+    (local $j i32)
+    (block $out
+      ;; Outer loop, i goes from 0 to len.
+      (loop $outer
+        (if
+          (i32.ge_s
+            (local.get $i)
+            (local.get $len)
+          )
+          (then
+            (br $out)
+          )
+        )
+        ;; We can infer both of these to be 1.
+        (drop
+          (i32.lt_s
+            (local.get $i)
+            (local.get $len)
+          )
+        )
+        (drop
+          (i32.ge_s
+            (local.get $i)
+            (i32.const 0)
+          )
+        )
+        (local.set $i
+          (i32.add
+            (local.get $i)
+            (i32.const 1)
+          )
+        )
+
+        ;; Inner loop, j goes from 0 to i.
+        (block $in
+          (local.set $j
+            (i32.const 0)
+          )
+          (loop $inner
+            (if
+              (i32.ge_s
+                (local.get $j)
+                (local.get $i)
+              )
+              (then
+                (br $in)
+              )
+            )
+            ;; We can infer both of these to be 1.
+            (drop
+              (i32.lt_s
+                (local.get $j)
+                (local.get $i)
+              )
+            )
+            (drop
+              (i32.ge_s
+                (local.get $j)
+                (i32.const 0)
+              )
+            )
+            (local.set $j
+              (i32.add
+                (local.get $j)
+                (i32.const 1)
+              )
+            )
+            (br $inner)
+          )
+        )
+
+        (br $outer)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $nested-increment-i-later (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $i i32)
+  ;; CHECK-NEXT:  (local $j i32)
+  ;; CHECK-NEXT:  (block $out
+  ;; CHECK-NEXT:   (loop $outer
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.ge_s
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (local.get $len)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (br $out)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (block $in
+  ;; CHECK-NEXT:     (local.set $j
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (loop $inner
+  ;; CHECK-NEXT:      (if
+  ;; CHECK-NEXT:       (i32.ge_s
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (local.get $i)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:       (then
+  ;; CHECK-NEXT:        (br $in)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (local.set $j
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (br $inner)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (local.set $i
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (br $outer)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $nested-increment-i-later (param $len i32)
+    ;; As $nested, but i is incremented after the inner loop.
+    (local $i i32)
+    (local $j i32)
+    (block $out
+      (loop $outer
+        (if
+          (i32.ge_s
+            (local.get $i)
+            (local.get $len)
+          )
+          (then
+            (br $out)
+          )
+        )
+        ;; We can infer both of these to be 1.
+        (drop
+          (i32.lt_s
+            (local.get $i)
+            (local.get $len)
+          )
+        )
+        (drop
+          (i32.ge_s
+            (local.get $i)
+            (i32.const 0)
+          )
+        )
+
+        ;; Inner loop.
+        (block $in
+          (local.set $j
+            (i32.const 0)
+          )
+          (loop $inner
+            (if
+              (i32.ge_s
+                (local.get $j)
+                (local.get $i)
+              )
+              (then
+                (br $in)
+              )
+            )
+            ;; We can infer both of these to be 1.
+            (drop
+              (i32.lt_s
+                (local.get $j)
+                (local.get $i)
+              )
+            )
+            (drop
+              (i32.ge_s
+                (local.get $j)
+                (i32.const 0)
+              )
+            )
+            (local.set $j
+              (i32.add
+                (local.get $j)
+                (i32.const 1)
+              )
+            )
+            (br $inner)
+          )
+        )
+
+        ;; Outer loop's increment+branch.
+        (local.set $i
+          (i32.add
+            (local.get $i)
+            (i32.const 1)
+          )
+        )
+        (br $outer)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $nested-from-nonconstant-no (type $1) (param $len i32)
+  ;; CHECK-NEXT:  (local $i i32)
+  ;; CHECK-NEXT:  (local $j i32)
+  ;; CHECK-NEXT:  (block $out
+  ;; CHECK-NEXT:   (loop $outer
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.ge_s
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (local.get $len)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (br $out)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (local.set $i
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (block $in
+  ;; CHECK-NEXT:     (local.set $j
+  ;; CHECK-NEXT:      (local.get $i)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (loop $inner
+  ;; CHECK-NEXT:      (if
+  ;; CHECK-NEXT:       (i32.ge_s
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (local.get $len)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:       (then
+  ;; CHECK-NEXT:        (br $in)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.ge_s
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (local.get $i)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (local.set $j
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $j)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (br $inner)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (br $outer)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $nested-from-nonconstant-no (param $len i32)
+    ;; As above, but the inner loop is i..len rather than 0..i
+    (local $i i32)
+    (local $j i32)
+    (block $out
+      (loop $outer
+        (if
+          (i32.ge_s
+            (local.get $i)
+            (local.get $len)
+          )
+          (then
+            (br $out)
+          )
+        )
+        ;; We can infer both of these to be 1.
+        (drop
+          (i32.lt_s
+            (local.get $i)
+            (local.get $len)
+          )
+        )
+        (drop
+          (i32.ge_s
+            (local.get $i)
+            (i32.const 0)
+          )
+        )
+        (local.set $i
+          (i32.add
+            (local.get $i)
+            (i32.const 1)
+          )
+        )
+
+        (block $in
+          (local.set $j
+            (local.get $i)
+          )
+          (loop $inner
+            (if
+              (i32.ge_s
+                (local.get $j)
+                (local.get $len)
+              )
+              (then
+                (br $in)
+              )
+            )
+            ;; We don't infer the second of these, as we don't extend ranges for
+            ;; non-constant initial values yet. TODO
+            (drop
+              (i32.lt_s
+                (local.get $j)
+                (local.get $len)
+              )
+            )
+            (drop
+              (i32.ge_s
+                (local.get $j)
+                (local.get $i)
+              )
+            )
+            (local.set $j
+              (i32.add
+                (local.get $j)
+                (i32.const 1)
+              )
+            )
+            (br $inner)
+          )
+        )
+
+        (br $outer)
+      )
+    )
+  )
+
+  ;; CHECK:      (func $impossible-branch (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (local $y i32)
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (br_if $loop
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $impossible-branch
+    (local $x i32)
+    (local $y i32)
+    (loop $loop
+      ;; x == y == 0, so x < y leads to a contradiction, and we never branch
+      ;; back up to the loop. We should not error here, and in fact infer a 0
+      ;; for this condition.
+      (br_if $loop
+        (i32.lt_s
+          (local.get $x)
+          (local.get $y)
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $impossible-branch-unsigned (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (local $y i32)
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (br_if $loop
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $impossible-branch-unsigned
+    (local $x i32)
+    (local $y i32)
+    ;; As above, but unsigned.
+    (loop $loop
+      (br_if $loop
+        (i32.lt_u
+          (local.get $x)
+          (local.get $y)
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $impossible-branch-signed-min (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (local $y i32)
+  ;; CHECK-NEXT:  (local.set $y
+  ;; CHECK-NEXT:   (i32.const -2147483648)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (br_if $loop
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $impossible-branch-signed-min
+    (local $x i32)
+    (local $y i32)
+    ;; $x defaults to 0 and $y is INT32_MIN. On the taken branch of $x <s $y,
+    ;; loop widening turns $x == 0 into the range $x <s $y && $x >=s 0 by first
+    ;; setting $x <s $y and then adding $x >=s 0. Because $y is INT32_MIN,
+    ;; setting $x <s $y immediately discovers a contradiction (making the branch
+    ;; unreachable) before $x >=s 0 is added, so we must handle adding further
+    ;; constraints to an already-unreachable state without asserting and infer
+    ;; 0 for the condition.
+    (local.set $y
+      (i32.const -2147483648)
+    )
+    (loop $loop
+      (br_if $loop
+        (i32.lt_s
+          (local.get $x)
+          (local.get $y)
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (local.set $x
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.gt_s
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow (param $x i32)
+    (if
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        ;; Normally, x >= 0 and x++ lead to x > 0. However, we overflow if
+        ;; x == MAX_INT, so we cannot optimize the dropped value below us.
+        (local.set $x
+          (i32.add
+            (local.get $x)
+            (i32.const 1)
+          )
+        )
+        (drop
+          (i32.gt_s
+            (local.get $x)
+            (i32.const 0)
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow-yes (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.le_s
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1000)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (local.set $x
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow-yes (param $x i32)
+    ;; As above, but we add an inner if that does x < 1000. Now x cannot be
+    ;; MAX_INT, so we do optimize to 1.
+    (if
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (if
+          (i32.le_s
+            (local.get $x)
+            (i32.const 1000)
+          )
+          (then
+            (local.set $x
+              (i32.add
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+            (drop
+              (i32.gt_s
+                (local.get $x)
+                (i32.const 0)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow-unsigned (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (local.set $x
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.gt_u
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow-unsigned (param $x i32)
+    ;; As above, but unsigned. We change the 0 to 1, as x >= 0 is always true
+    ;; for unsigned anyhow.
+    (if
+      (i32.ge_u
+        (local.get $x)
+        (i32.const 1)
+      )
+      (then
+        (local.set $x
+          (i32.add
+            (local.get $x)
+            (i32.const 1)
+          )
+        )
+        ;; We do not optimize, due to the risk of overflow.
+        (drop
+          (i32.gt_u
+            (local.get $x)
+            (i32.const 1)
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow-unsigned-yes (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.le_u
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 1000)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (local.set $x
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow-unsigned-yes (param $x i32)
+    ;; As above, but unsigned.
+    (if
+      (i32.ge_u
+        (local.get $x)
+        (i32.const 1)
+      )
+      (then
+        (if
+          (i32.le_u
+            (local.get $x)
+            (i32.const 1000)
+          )
+          (then
+            (local.set $x
+              (i32.add
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+            ;; We do optimize to 1.
+            (drop
+              (i32.gt_u
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow-unsigned-yes-nonconstant (type $2) (param $x i32) (param $y i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.lt_u
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (local.get $y)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (local.set $x
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow-unsigned-yes-nonconstant (param $x i32) (param $y i32)
+    ;; As above, but the upper bound is not a constant, it is $y, another
+    ;; unknown value. This is still enough: $x < $y means $x++ cannot overflow,
+    ;; as it was not MAX_INT.
+    (if
+      (i32.ge_u
+        (local.get $x)
+        (i32.const 1)
+      )
+      (then
+        (if
+          (i32.lt_u
+            (local.get $x)
+            (local.get $y)
+          )
+          (then
+            (local.set $x
+              (i32.add
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+            ;; We do optimize to 1.
+            (drop
+              (i32.gt_u
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $add-overflow-signed-yes-nonconstant (type $2) (param $x i32) (param $y i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.lt_s
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (local.get $y)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (local.set $x
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $add-overflow-signed-yes-nonconstant (param $x i32) (param $y i32)
+    ;; Ditto, signed.
+    (if
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 1)
+      )
+      (then
+        (if
+          (i32.lt_s
+            (local.get $x)
+            (local.get $y)
+          )
+          (then
+            (local.set $x
+              (i32.add
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+            ;; We do optimize to 1.
+            (drop
+              (i32.gt_s
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $increment-tee (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (local $y i32)
+  ;; CHECK-NEXT:  (loop $label1
+  ;; CHECK-NEXT:   (if
+  ;; CHECK-NEXT:    (i32.gt_s
+  ;; CHECK-NEXT:     (local.get $y)
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (then
+  ;; CHECK-NEXT:     (unreachable)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (local.set $y
+  ;; CHECK-NEXT:    (local.tee $x
+  ;; CHECK-NEXT:     (i32.add
+  ;; CHECK-NEXT:      (local.get $y)
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (br $label1)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $increment-tee
+    (local $x i32)
+    (local $y i32)
+    ;; A loop, where $y is incremented but there is a tee in the middle. The loop
+    ;; is unbounded (the exit condition is never hit), so we must be careful to
+    ;; not keep calculating 1,2,3, without limit. The tee in the middle should not
+    ;; confuse us: we apply the +=1 operation to x directly, but y reads it
+    ;; through the tee. We should stop calculating anything about both rather than
+    ;; hang for a long time.
+    (loop $label1
+      (if
+        (i32.gt_s
+          (local.get $y)
+          (local.get $x)
+        )
+        (then
+          (unreachable)
+        )
+      )
+      (local.set $y
+        (local.tee $x
+          (i32.add
+            (local.get $y)
+            (i32.const 1)
+          )
+        )
+      )
+      (br $label1)
+    )
+  )
+
+  ;; CHECK:      (func $bound-incremented-call (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (if
+  ;; CHECK-NEXT:    (i32.lt_s
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (call $import)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (then
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (local.set $x
+  ;; CHECK-NEXT:      (i32.add
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (br $loop)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-incremented-call
+    ;; A loop whose upper bound is an arbitrary expression (a call). Knowing
+    ;; x <_s call proves x <_s INT_MAX, so x++ cannot overflow and x >= 0 is
+    ;; preserved across the loop.
+    (local $x i32)
+    (loop $loop
+      (if
+        (i32.lt_s
+          (local.get $x)
+          (call $import)
+        )
+        (then
+          ;; Both optimize: x >= 0 is 1, x < 0 is 0.
+          (drop
+            (i32.ge_s
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (drop
+            (i32.lt_s
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (local.set $x
+            (i32.add
+              (local.get $x)
+              (i32.const 1)
+            )
+          )
+          (br $loop)
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $bound-incremented-call-flipped (type $0)
+  ;; CHECK-NEXT:  (local $x i32)
+  ;; CHECK-NEXT:  (loop $loop
+  ;; CHECK-NEXT:   (if
+  ;; CHECK-NEXT:    (i32.gt_s
+  ;; CHECK-NEXT:     (call $import)
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (then
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (drop
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (local.set $x
+  ;; CHECK-NEXT:      (i32.add
+  ;; CHECK-NEXT:       (local.get $x)
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (br $loop)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-incremented-call-flipped
+    ;; As above, but with the local on the right side (call >_s x).
+    (local $x i32)
+    (loop $loop
+      (if
+        (i32.gt_s
+          (call $import)
+          (local.get $x)
+        )
+        (then
+          ;; Both optimize: x >= 0 is 1, x < 0 is 0.
+          (drop
+            (i32.ge_s
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (drop
+            (i32.lt_s
+              (local.get $x)
+              (i32.const 0)
+            )
+          )
+          (local.set $x
+            (i32.add
+              (local.get $x)
+              (i32.const 1)
+            )
+          )
+          (br $loop)
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $bound-incremented-unsigned-call (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.ge_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (if
+  ;; CHECK-NEXT:     (i32.lt_u
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (call $import)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (then
+  ;; CHECK-NEXT:      (local.set $x
+  ;; CHECK-NEXT:       (i32.add
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i32.const 1)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (drop
+  ;; CHECK-NEXT:       (i32.const 1)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-incremented-unsigned-call (param $x i32)
+    ;; Unsigned version: x >=_u 1 and x <_u call proves no overflow on x++, so
+    ;; x >_u 1 after the increment.
+    (if
+      (i32.ge_u
+        (local.get $x)
+        (i32.const 1)
+      )
+      (then
+        (if
+          (i32.lt_u
+            (local.get $x)
+            (call $import)
+          )
+          (then
+            (local.set $x
+              (i32.add
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+            ;; Optimizes to 1.
+            (drop
+              (i32.gt_u
+                (local.get $x)
+                (i32.const 1)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $bound-call-no-negate (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.lt_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (call $import)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (else
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.eq
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 2147483647)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-call-no-negate (param $x i32)
+    ;; x <_s call proves x <_s INT_MAX in the then branch, but must NOT be
+    ;; negated to x >=_s INT_MAX in the else branch.
+    (if
+      (i32.lt_s
+        (local.get $x)
+        (call $import)
+      )
+      (then
+        ;; Optimizes to 1.
+        (drop
+          (i32.lt_s
+            (local.get $x)
+            (i32.const 2147483647)
+          )
+        )
+      )
+      (else
+        ;; Must NOT optimize.
+        (drop
+          (i32.eq
+            (local.get $x)
+            (i32.const 2147483647)
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $bound-call-interference (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.lt_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (block (result i32)
+  ;; CHECK-NEXT:     (local.set $x
+  ;; CHECK-NEXT:      (call $import)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (call $import)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.lt_s
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i32.const 2147483647)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-call-interference (param $x i32)
+    ;; Modifying $x in the RHS interferes with the LHS local.get $x, so we must
+    ;; NOT emit x <_s INT_MAX.
+    (if
+      (i32.lt_s
+        (local.get $x)
+        (block (result i32)
+          (local.set $x
+            (call $import)
+          )
+          (call $import)
+        )
+      )
+      (then
+        ;; Must NOT optimize.
+        (drop
+          (i32.lt_s
+            (local.get $x)
+            (i32.const 2147483647)
+          )
+        )
+      )
+    )
+  )
+
+  ;; CHECK:      (func $bound-gt-call (type $1) (param $x i32)
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.gt_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (call $import)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 1)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.gt_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (call $import)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (if
+  ;; CHECK-NEXT:   (i32.lt_u
+  ;; CHECK-NEXT:    (call $import)
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (drop
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $bound-gt-call (param $x i32)
+    ;; x >_s call proves x >_s INT_MIN.
+    (if
+      (i32.gt_s
+        (local.get $x)
+        (call $import)
+      )
+      (then
+        ;; Optimizes to 1.
+        (drop
+          (i32.gt_s
+            (local.get $x)
+            (i32.const -2147483648)
+          )
+        )
+      )
+    )
+    ;; x >_u call proves x >_u 0 (so eqz is 0).
+    (if
+      (i32.gt_u
+        (local.get $x)
+        (call $import)
+      )
+      (then
+        ;; Optimizes to 0.
+        (drop
+          (i32.eqz
+            (local.get $x)
+          )
+        )
+      )
+    )
+    ;; Flipped: call <_u x proves x >_u 0.
+    (if
+      (i32.lt_u
+        (call $import)
+        (local.get $x)
+      )
+      (then
+        ;; Optimizes to 0.
+        (drop
+          (i32.eqz
+            (local.get $x)
+          )
+        )
       )
     )
   )

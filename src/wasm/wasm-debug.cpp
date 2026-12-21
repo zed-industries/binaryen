@@ -1789,7 +1789,11 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         oldLowPC = oldValue;
         newLowPC = newValue;
         hasLowPC = true;
-        yamlValue.Value = newValue;
+        // The linker's marks for a dead DIE are kept: they map to nothing, and
+        // zero in their place would read as an address.
+        bool isDead =
+          oldValue == BinaryLocation(-1) || oldValue == BinaryLocation(-2);
+        yamlValue.Value = isDead ? oldValue : newValue;
       } else if (attr == llvm::dwarf::DW_AT_stmt_list) {
         // This is an offset into the debug line section.
         yamlValue.Value =

@@ -22,7 +22,7 @@
 #include <memory>
 
 #include "execution-results.h"
-#include "fuzzing.h"
+#include "fuzzing/fuzzing.h"
 #include "optimization-options.h"
 #include "pass.h"
 #include "shell-interface.h"
@@ -87,6 +87,8 @@ int main(int argc, const char* argv[]) {
   bool fuzzOOB = true;
   bool fuzzPreserveImportsAndExports = false;
   bool fuzzAgainstJS = false;
+  bool fuzzNoInvokes = false;
+  FuzzParams fuzzParams;
   std::string fuzzImport;
   std::string emitSpecWrapper;
   std::string emitWasm2CWrapper;
@@ -110,7 +112,7 @@ For more on how to optimize effectively, see
 
   https://github.com/WebAssembly/binaryen/wiki/Optimizer-Cookbook
   https://github.com/WebAssembly/binaryen/wiki/GC-Optimization-Guidebook
-                            )");
+)");
 
   options
     .add("--output",
@@ -220,6 +222,23 @@ For more on how to optimize effectively, see
       Options::Arguments::Zero,
       [&](Options* o, const std::string& arguments) { fuzzAgainstJS = true; })
     .add(
+      "--fuzz-no-invokes",
+      "",
+      "do not emit invoker functions in the fuzzer",
+      WasmOptOption,
+      Options::Arguments::Zero,
+      [&](Options* o, const std::string& arguments) { fuzzNoInvokes = true; })
+    .add(
+      "--fuzz-hang-limit",
+      "",
+      "the number of runtime iterations (function calls, loop backbranches) we "
+      "allow before we trap to prevent a hangs (0 means no hang protection)",
+      WasmOptOption,
+      Options::Arguments::One,
+      [&](Options* o, const std::string& arguments) {
+        fuzzParams.HANG_LIMIT = std::stoi(arguments);
+      })
+    .add(
       "--fuzz-import",
       "",
       "a module to use as an import in -ttf mode",
@@ -300,11 +319,10 @@ For more on how to optimize effectively, see
     // If the user asked to print the module, print it even if invalid,
     // as otherwise there is no way to print the broken module (the pass
     // to print would not be reached).
-    if (std::any_of(options.passes.begin(),
-                    options.passes.end(),
-                    [](const OptimizationOptions::PassInfo& info) {
-                      return info.name == "print";
-                    })) {
+    if (std::ranges::any_of(options.passes,
+                            [](const OptimizationOptions::PassInfo& info) {
+                              return info.name == "print";
+                            })) {
       std::cout << wasm << '\n';
     }
     Fatal() << message;
@@ -322,7 +340,6 @@ For more on how to optimize effectively, see
     // asked to remove it.
     reader.setDWARF(options.passOptions.debugInfo &&
                     !willRemoveDebugInfo(options.passes));
-    reader.setProfile(options.profile);
     try {
       reader.read(inputFile, wasm, inputSourceMapFilename);
     } catch (ParseException& p) {
@@ -353,11 +370,12 @@ For more on how to optimize effectively, see
   }
   if (translateToFuzz) {
     TranslateToFuzzReader reader(
-      wasm, options.extra["infile"], options.passOptions.worldMode);
+      fuzzParams, wasm, options.extra["infile"], options.passOptions.worldMode);
     reader.setAllowMemory(fuzzMemory);
     reader.setAllowOOB(fuzzOOB);
     reader.setPreserveImportsAndExports(fuzzPreserveImportsAndExports);
     reader.setAgainstJS(fuzzAgainstJS);
+    reader.setNoInvokes(fuzzNoInvokes);
     if (!fuzzImport.empty()) {
       reader.setImportedModule(fuzzImport);
     }
@@ -475,10 +493,8 @@ For more on how to optimize effectively, see
 
   if (!options.extra.contains("output")) {
     if (!options.quiet) {
-      bool printsToStdout = std::any_of(
-        options.passes.begin(),
-        options.passes.end(),
-        [](const OptimizationOptions::PassInfo& info) {
+      bool printsToStdout = std::ranges::any_of(
+        options.passes, [](const OptimizationOptions::PassInfo& info) {
           return info.name == "print" || info.name == "print-function-map";
         });
       if (!printsToStdout) {

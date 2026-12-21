@@ -80,7 +80,7 @@ public:
 
   template<typename... ArgTypes> void emplace_back(ArgTypes&&... Args) {
     assert(usedFixed < N);
-    new (&fixed[usedFixed++]) T(std::forward<ArgTypes>(Args)...);
+    fixed[usedFixed++] = T(std::forward<ArgTypes>(Args)...);
   }
 
   void pop_back() {
@@ -123,10 +123,6 @@ public:
     return true;
   }
 
-  bool operator!=(const inplace_vector<T, N>& other) const {
-    return !(*this == other);
-  }
-
   // iteration
 
   struct Iterator : wasm::ParentIndexIterator<inplace_vector<T, N>*, Iterator> {
@@ -134,6 +130,7 @@ public:
     using pointer = T*;
     using reference = T&;
 
+    Iterator() = default;
     Iterator(inplace_vector<T, N>* parent, size_t index)
       : wasm::ParentIndexIterator<inplace_vector<T, N>*, Iterator>{parent,
                                                                    index} {}
@@ -148,13 +145,13 @@ public:
     using pointer = const T*;
     using reference = const T&;
 
+    ConstIterator() = default;
     ConstIterator(const inplace_vector<T, N>* parent, size_t index)
       : wasm::ParentIndexIterator<const inplace_vector<T, N>*, ConstIterator>{
           parent, index} {}
     ConstIterator(const Iterator& other)
       : wasm::ParentIndexIterator<const inplace_vector<T, N>*, ConstIterator>{
           other.parent, other.index} {}
-    ConstIterator(const ConstIterator& other) = default;
 
     const T& operator*() const { return (*this->parent)[this->index]; }
     const T* operator->() const { return &(*this->parent)[this->index]; }

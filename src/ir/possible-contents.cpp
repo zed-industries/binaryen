@@ -17,7 +17,7 @@
 #include <optional>
 #include <variant>
 
-#include "analysis/cfg.h"
+#include "cfg/cfg.h"
 #include "ir/bits.h"
 #include "ir/branch-utils.h"
 #include "ir/eh-utils.h"
@@ -197,14 +197,14 @@ void PossibleContents::intersect(const PossibleContents& other) {
   auto newType = Type::getGreatestLowerBound(type, otherType);
 
   auto setNoneOrNull = [&]() {
-    if (newType.isNullable()) {
+    if (newType.isNullableRef()) {
       value = Literal::makeNull(heapType);
     } else {
       value = None();
     }
   };
 
-  if (newType == Type::unreachable || newType.isNull()) {
+  if (newType == Type::unreachable || newType.isBottomRef()) {
     setNoneOrNull();
     return;
   }
@@ -278,7 +278,7 @@ bool PossibleContents::haveIntersection(const PossibleContents& a,
   auto aHeapType = aType.getHeapType();
   auto bHeapType = bType.getHeapType();
 
-  if (aType.isNullable() && bType.isNullable() &&
+  if (aType.isNullableRef() && bType.isNullableRef() &&
       aHeapType.getBottom() == bHeapType.getBottom()) {
     // A compatible null is possible on both sides.
     return true;
@@ -356,7 +356,7 @@ bool PossibleContents::isSubContents(const PossibleContents& a,
 
   if (b.isFullConeType()) {
     if (a.isNull()) {
-      return b.getType().isNullable();
+      return b.getType().isNullableRef();
     }
     return Type::isSubType(a.getType(), b.getType());
   }
@@ -418,9 +418,7 @@ template<typename T> struct Link {
   T from;
   T to;
 
-  bool operator==(const Link<T>& other) const {
-    return from == other.from && to == other.to;
-  }
+  bool operator==(const Link<T>&) const = default;
 };
 
 using LocationLink = Link<Location>;
@@ -1098,6 +1096,7 @@ struct InfoCollector
   void visitStructWait(StructWait* curr) { addRoot(curr); }
   void visitWaitqueueNew(WaitqueueNew* curr) { addRoot(curr); }
   void visitWaitqueueNotify(WaitqueueNotify* curr) { addRoot(curr); }
+  void visitPublish(Publish* curr) { receiveChildValue(curr->ref, curr); }
   // Array operations access the array's location, parallel to how structs work.
   void visitArrayGet(ArrayGet* curr) {
     if (!isRelevant(curr->ref)) {
@@ -1410,8 +1409,12 @@ struct InfoCollector
     // continuation values.
     auto numTags = curr->handlerTags.size();
     for (Index tagIndex = 0; tagIndex < numTags; tagIndex++) {
-      auto tag = curr->handlerTags[tagIndex];
       auto target = curr->handlerBlocks[tagIndex];
+      if (!target) {
+        // A switch handler does not branch to a target block.
+        continue;
+      }
+      auto tag = curr->handlerTags[tagIndex];
       auto params = getModule()->getTag(tag)->params();
 
       // Add the values from the tag.
@@ -1666,7 +1669,7 @@ private:
   void optimizeCallCasts(Expression* call,
                          const ExpressionList& operands,
                          const CastParams& targetCastParams,
-                         const analysis::CFGBlockIndexes& blockIndexes,
+                         const CFGBlockIndexes& blockIndexes,
                          TNHInfo& info);
 };
 
@@ -1759,7 +1762,7 @@ void TNHOracle::scan(Function* func,
     // This function is called with the reference that will be trapped on,
     // if it is null.
     void notePossibleTrap(Expression* expr) {
-      if (!expr->type.isRef() || expr->type.isNonNullable()) {
+      if (!expr->type.isNullableRef()) {
         return;
       }
       noteCast(expr, Type(expr->type.getHeapType(), NonNullable));
@@ -1771,6 +1774,7 @@ void TNHOracle::scan(Function* func,
     void visitStructCmpxchg(StructCmpxchg* curr) {
       notePossibleTrap(curr->ref);
     }
+    // TODO: visitStructWait
     void visitArrayGet(ArrayGet* curr) { notePossibleTrap(curr->ref); }
     void visitArraySet(ArraySet* curr) { notePossibleTrap(curr->ref); }
     void visitArrayLoad(ArrayLoad* curr) { notePossibleTrap(curr->ref); }
@@ -1861,12 +1865,12 @@ void TNHOracle::infer() {
   doAnalysis([&](Function* func, TNHInfo& info) {
     // We will need some CFG information below. Computing this is expensive, so
     // only do it if we find optimization opportunities.
-    std::optional<analysis::CFGBlockIndexes> blockIndexes;
+    std::optional<CFGBlockIndexes> blockIndexes;
 
     auto ensureCFG = [&]() {
       if (!blockIndexes) {
-        auto cfg = analysis::CFG::fromFunction(func, &wasm);
-        blockIndexes = analysis::CFGBlockIndexes(cfg);
+        auto cfg = CFG::fromFunction(func, &wasm);
+        blockIndexes = CFGBlockIndexes(cfg);
       }
     };
 
@@ -2006,7 +2010,7 @@ void TNHOracle::infer() {
 void TNHOracle::optimizeCallCasts(Expression* call,
                                   const ExpressionList& operands,
                                   const CastParams& targetCastParams,
-                                  const analysis::CFGBlockIndexes& blockIndexes,
+                                  const CFGBlockIndexes& blockIndexes,
                                   TNHInfo& info) {
   // Optimize in the same basic block as the call: all instructions still in
   // that block will definitely execute if the call is reached. We will do that
@@ -2927,16 +2931,13 @@ void Flower::flowToTargetsAfterUpdate(LocationIndex locationIndex,
   // prune any targets that we do not need to bother sending content to in the
   // future, to save space and work later.
   auto& targets = getTargets(locationIndex);
-  targets.erase(std::remove_if(targets.begin(),
-                               targets.end(),
-                               [&](LocationIndex targetIndex) {
+  std::erase_if(targets, [&](LocationIndex targetIndex) {
 #if defined(POSSIBLE_CONTENTS_DEBUG) && POSSIBLE_CONTENTS_DEBUG >= 2
-                                 std::cout << "  send to target\n";
-                                 dump(getLocation(targetIndex));
+    std::cout << "  send to target\n";
+    dump(getLocation(targetIndex));
 #endif
-                                 return !updateContents(targetIndex, contents);
-                               }),
-                targets.end());
+    return !updateContents(targetIndex, contents);
+  });
 
   if (contents.isMany()) {
     // We contain Many, and just called updateContents on our targets to send
@@ -3176,7 +3177,7 @@ void Flower::filterPackedDataReads(PossibleContents& contents,
   }
 
   // If there is no struct or array to read, no value will ever be returned.
-  if (ref->type.isNull()) {
+  if (ref->type.isBottomRef()) {
     contents = PossibleContents::none();
     return;
   }

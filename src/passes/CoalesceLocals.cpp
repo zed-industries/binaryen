@@ -26,16 +26,26 @@
 //
 
 #include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <limits>
 #include <memory>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "cfg/liveness-traversal.h"
+#include "ir/literal-utils.h"
+#include "ir/manipulation.h"
 #include "ir/numbering.h"
 #include "ir/utils.h"
+#include "literal.h"
 #include "pass.h"
 #include "support/learning.h"
 #include "support/permutations.h"
 #include "support/sparse_square_matrix.h"
+#include "wasm-traversal.h"
 #include "wasm.h"
 
 #ifndef CFG_PROFILE
@@ -468,7 +478,7 @@ std::vector<Index> adjustOrderByPriorities(std::vector<Index>& baseline,
                                            std::vector<Index>& priorities) {
   std::vector<Index> ret = baseline;
   std::vector<Index> reversed = makeReversed(baseline);
-  std::sort(ret.begin(), ret.end(), [&priorities, &reversed](Index x, Index y) {
+  std::ranges::sort(ret, [&priorities, &reversed](Index x, Index y) {
     return priorities[x] > priorities[y] ||
            (priorities[x] == priorities[y] && reversed[x] < reversed[y]);
   });

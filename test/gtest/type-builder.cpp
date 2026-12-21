@@ -585,6 +585,70 @@ TEST_F(TypeTest, CanonicalizeDescriptors) {
   EXPECT_NE(built[0].getRecGroup(), built[4].getRecGroup());
 }
 
+TEST_F(TypeTest, MismatchedDescriptorFinality) {
+  // Described type is final, descriptor type is open.
+  {
+    TypeBuilder builder(2);
+    builder.createRecGroup(0, 2);
+    builder[0] = Struct{};
+    builder[1].setOpen() = Struct{};
+    builder[0].descriptor(builder[1]);
+    builder[1].describes(builder[0]);
+
+    auto result = builder.build();
+    EXPECT_FALSE(result);
+    const auto* error = result.getError();
+    ASSERT_TRUE(error);
+    EXPECT_EQ(error->reason,
+              TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality);
+    EXPECT_EQ(error->index, 0u);
+  }
+
+  // Described type is open, descriptor type is final.
+  {
+    TypeBuilder builder(2);
+    builder.createRecGroup(0, 2);
+    builder[0].setOpen() = Struct{};
+    builder[1] = Struct{};
+    builder[0].descriptor(builder[1]);
+    builder[1].describes(builder[0]);
+
+    auto result = builder.build();
+    EXPECT_FALSE(result);
+    const auto* error = result.getError();
+    ASSERT_TRUE(error);
+    EXPECT_EQ(error->reason,
+              TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality);
+    EXPECT_EQ(error->index, 0u);
+  }
+
+  // Both are final: succeeds.
+  {
+    TypeBuilder builder(2);
+    builder.createRecGroup(0, 2);
+    builder[0] = Struct{};
+    builder[1] = Struct{};
+    builder[0].descriptor(builder[1]);
+    builder[1].describes(builder[0]);
+
+    auto result = builder.build();
+    EXPECT_TRUE(result);
+  }
+
+  // Both are open: succeeds.
+  {
+    TypeBuilder builder(2);
+    builder.createRecGroup(0, 2);
+    builder[0].setOpen() = Struct{};
+    builder[1].setOpen() = Struct{};
+    builder[0].descriptor(builder[1]);
+    builder[1].describes(builder[0]);
+
+    auto result = builder.build();
+    EXPECT_TRUE(result);
+  }
+}
+
 TEST_F(TypeTest, CanonicalizeFinal) {
   // Types are different if their finality flag is different.
   TypeBuilder builder(2);
@@ -1819,4 +1883,15 @@ TEST_F(TypeTest, TestSupertypes) {
   ASSERT_EQ(array2.getDeclaredSuperType(), array1);
   ASSERT_FALSE(sig1.getDeclaredSuperType());
   ASSERT_EQ(sig2.getDeclaredSuperType(), sig1);
+}
+
+TEST_F(TypeTest, FieldByteSize) {
+  // Simple types
+  EXPECT_EQ(Field(Type::i32, Immutable).getByteSize(), 4u);
+  EXPECT_EQ(Field(Type::i64, Immutable).getByteSize(), 8u);
+
+  // Packed types
+  EXPECT_EQ(Field(Field::PackedType::i8, Immutable).getByteSize(), 1u);
+  EXPECT_EQ(Field(Field::PackedType::i16, Immutable).getByteSize(), 2u);
+  EXPECT_EQ(Field(Field::PackedType::NotPacked, Immutable).getByteSize(), 4u);
 }

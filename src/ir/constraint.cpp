@@ -16,7 +16,11 @@
 
 #include <optional>
 
+#include "ir/bits.h"
 #include "ir/constraint.h"
+#include "ir/find_all.h"
+#include "ir/gc-type-utils.h"
+#include "ir/local-utils.h"
 #include "ir/properties.h"
 #include "wasm.h"
 
@@ -24,9 +28,214 @@ namespace wasm::constraint {
 
 namespace {
 
+std::optional<SpansU2>
+getSpansInternal(const Constraint& c, std::optional<Type> type, bool exact) {
+  using namespace Abstract;
+
+  auto* cc = std::get_if<Literal>(&c.term);
+  if (cc) {
+    // If passed in, the type must be right.
+    assert(!type || *type == cc->type);
+
+    type = cc->type;
+  }
+
+  if (type && !type->isInteger()) {
+    // References etc. do not convert to spans.
+    return {};
+  }
+
+  // Maximum values, as represented as uint64_t's. We generate spans on unsigned
+  // values, converting signed ones to their unsigned representations.
+  uint64_t maxUnsigned = type && *type == Type::i32
+                           ? std::numeric_limits<uint32_t>::max()
+                           : std::numeric_limits<uint64_t>::max();
+  uint64_t maxSigned = type && *type == Type::i32
+                         ? std::numeric_limits<int32_t>::max()
+                         : std::numeric_limits<int64_t>::max();
+  uint64_t minSigned = maxSigned + 1;
+
+  if (!cc) {
+    // Not comparing to a constant, so we can't infer anything exact, but might
+    // if we just need something we can prove, and if we know the type.
+    if (exact || !type) {
+      return {};
+    }
+
+    switch (c.op) {
+      // x < y, i.e., x is less than *something*, proves x != MAX_INT.
+      case LtS:
+        // In the signed case, this is a pair of spans: all to the left and all
+        // to the right of MAX_INT.
+        return SpansU2{{0, maxSigned - 1}, {maxSigned + 1, maxUnsigned}};
+      case LtU:
+        return SpansU2{{0, maxUnsigned - 1}};
+
+      // Similarly, x > y proves x != MIN_INT.
+      case GtS:
+        return SpansU2{{0, minSigned - 1}, {minSigned + 1, maxUnsigned}};
+      case GtU:
+        return SpansU2{{1, maxUnsigned}};
+
+      default: {
+      }
+    }
+
+    return {};
+  }
+
+  auto x = cc->getUnsigned();
+
+  switch (c.op) {
+    case Eq:
+      return SpansU2{{x, x}};
+    case Ne:
+      if (x == 0) {
+        return SpansU2{{1, maxUnsigned}};
+      }
+      if (x == maxUnsigned) {
+        return SpansU2{{0, maxUnsigned - 1}};
+      }
+      return SpansU2{{0, x - 1}, {x + 1, maxUnsigned}};
+
+    case LtS:
+      if (x == minSigned) {
+        // Less than the lowest possible number is an empty span.
+        return SpansU2{};
+      }
+      if (x > maxSigned) {
+        // A negative number, so just a single span.
+        return SpansU2{{maxSigned + 1, x - 1}};
+      }
+      if (x == 0) {
+        // All negative numbers are possible.
+        return SpansU2{{maxSigned + 1, maxUnsigned}};
+      }
+      // A positive number, so all negative ones are possible, and some
+      // positive.
+      return SpansU2{{0, x - 1}, {maxSigned + 1, maxUnsigned}};
+    case LtU:
+      if (x == 0) {
+        // Less than the lowest possible number is an empty span.
+        return SpansU2{};
+      }
+      return SpansU2{{0, x - 1}};
+    case LeS:
+      if (x > maxSigned) {
+        // A negative number, so just a single span.
+        return SpansU2{{maxSigned + 1, x}};
+      }
+      if (x == maxSigned) {
+        // All numbers are possible.
+        return SpansU2{{0, maxUnsigned}};
+      }
+      // A non-negative number, so all negative ones are possible, and some
+      // positive.
+      return SpansU2{{0, x}, {maxSigned + 1, maxUnsigned}};
+    case LeU:
+      return SpansU2{{0, x}};
+
+    case GtS:
+      if (x == maxSigned) {
+        // Greater than the highest possible number is an empty span.
+        return SpansU2{};
+      }
+      if (x <= maxSigned) {
+        // A non-negative number, so just a single span.
+        return SpansU2{{x + 1, maxSigned}};
+      }
+      if (x == maxUnsigned) {
+        // GtS negative one, so 0 and above.
+        return SpansU2{{0, maxSigned}};
+      }
+      // A negative number, so all positive ones are possible, and some
+      // negative.
+      return SpansU2{{0, maxSigned}, {x + 1, maxUnsigned}};
+    case GtU:
+      if (x == maxUnsigned) {
+        // Greater than the highest possible number is an empty span.
+        return SpansU2{};
+      }
+      return SpansU2{{x + 1, maxUnsigned}};
+    case GeS:
+      if (x == minSigned) {
+        // All numbers are possible.
+        return SpansU2{{0, maxUnsigned}};
+      }
+      if (x <= maxSigned) {
+        // A non-negative number, so just a single span.
+        return SpansU2{{x, maxSigned}};
+      }
+      // A negative number, so all positive ones are possible, and some
+      // negative.
+      return SpansU2{{0, maxSigned}, {x, maxUnsigned}};
+    case GeU:
+      return SpansU2{{x, maxUnsigned}};
+
+    default: {
+    }
+  }
+
+  return {};
+}
+
+} // anonymous namespace
+
+std::optional<SpansU2> Constraint::getSpans(std::optional<Type> type) const {
+  return getSpansInternal(*this, type, true);
+}
+
+std::optional<SpansU2>
+Constraint::getProvenSpans(std::optional<Type> type) const {
+  return getSpansInternal(*this, type, false);
+}
+
+namespace {
+
 Result TrueFalse(bool x) { return x ? True : False; }
 
 Result TrueFalse(Literal x) { return TrueFalse(x.getUnsigned()); }
+
+Result invertResult(Result r) {
+  if (r == True) {
+    return False;
+  }
+  if (r == False) {
+    return True;
+  }
+  return Unknown;
+}
+
+// Evaluate whether a => b, where a and b are TypeTest / NotTypeTest operations
+// on reference types.
+Result
+provesTypePair(Abstract::Op aOp, Type aType, Abstract::Op bOp, Type bType) {
+  assert((aOp == Abstract::TypeTest || aOp == Abstract::NotTypeTest) &&
+         (bOp == Abstract::TypeTest || bOp == Abstract::NotTypeTest));
+  assert(aType.isRef() && bType.isRef());
+
+  if (bOp == Abstract::NotTypeTest) {
+    return invertResult(provesTypePair(aOp, aType, Abstract::TypeTest, bType));
+  }
+
+  if (aOp == Abstract::TypeTest) {
+    if (Type::isSubType(aType, bType)) {
+      return True;
+    }
+    auto glb = Type::getGreatestLowerBound(aType, bType);
+    if (glb == Type::unreachable ||
+        GCTypeUtils::isTriviallyUninhabitable(glb)) {
+      return False;
+    }
+  } else {
+    // !matches(x, aType) and bType <: aType implies !matches(x, bType).
+    if (Type::isSubType(bType, aType)) {
+      return False;
+    }
+  }
+
+  return Unknown;
+}
 
 // Evaluate whether a => b, where a and b are operations on constants.
 Result provesConstantPair(Abstract::Op aOp,
@@ -40,9 +249,9 @@ Result provesConstantPair(Abstract::Op aOp,
   if (aOp == Eq) {
     switch (bOp) {
       case Eq:
-        return TrueFalse(aConstant == bConstant);
+        return TrueFalse(aConstant.eq(bConstant));
       case Ne:
-        return TrueFalse(aConstant != bConstant);
+        return TrueFalse(aConstant.ne(bConstant));
       case LtS:
         return TrueFalse(aConstant.ltS(bConstant));
       case LeS:
@@ -66,14 +275,14 @@ Result provesConstantPair(Abstract::Op aOp,
 
   // a != A =?=> a == B. False if A = B, else unknown.
   if (aOp == Ne && bOp == Eq) {
-    if (aConstant == bConstant) {
+    if (aConstant.eq(bConstant).getInteger()) {
       return False;
     }
   }
 
   // a != A =?=> a != B. True if A = B, else unknown.
   if (aOp == Ne && bOp == Ne) {
-    if (aConstant == bConstant) {
+    if (aConstant.eq(bConstant).getInteger()) {
       return True;
     }
   }
@@ -91,6 +300,66 @@ Result provesConstantPair(Abstract::Op aOp,
   return Unknown;
 }
 
+// Evaluate whether a => b, where a and b are operations on identical terms.
+Result provesTermEqualPair(Abstract::Op aOp, Abstract::Op bOp) {
+  using namespace Abstract;
+
+  // Trivial cases where aOp == bOp or aOp == !bOp are taken care of elsewhere.
+  assert(aOp != bOp && aOp != Abstract::negateRelational(bOp));
+
+  switch (aOp) {
+    case Eq:
+      // == proves >= etc. true, and > (without =) false
+      if (bOp == LeU || bOp == LeS || bOp == GeU || bOp == GeS) {
+        return True;
+      }
+      if (bOp == LtU || bOp == LtS || bOp == GtU || bOp == GtS) {
+        return False;
+      }
+      break;
+    case LtS:
+      // < proves <=, != true and ==, > false
+      if (bOp == LeS || bOp == Ne) {
+        return True;
+      }
+      if (bOp == Eq || bOp == GtS) {
+        return False;
+      }
+      break;
+    case GtS:
+      // Ditto, with G instead of L.
+      if (bOp == GeS || bOp == Ne) {
+        return True;
+      }
+      if (bOp == Eq || bOp == LtS) {
+        return False;
+      }
+      break;
+    case LtU:
+      // Ditto, with unsigned.
+      if (bOp == LeU || bOp == Ne) {
+        return True;
+      }
+      if (bOp == Eq || bOp == GtU) {
+        return False;
+      }
+      break;
+    case GtU:
+      // Ditto, with G instead of L.
+      if (bOp == GeU || bOp == Ne) {
+        return True;
+      }
+      if (bOp == Eq || bOp == LtU) {
+        return False;
+      }
+      break;
+    default: {
+    }
+  }
+
+  return Unknown;
+}
+
 // Core comparison of two constraints: whether a => b
 Result provesPair(const Constraint& a, const Constraint& b) {
   // A thing always implies itself.
@@ -103,11 +372,77 @@ Result provesPair(const Constraint& a, const Constraint& b) {
     return False;
   }
 
+  // Comparisons of two types (TypeTest / NotTypeTest).
+  auto* aType = std::get_if<Type>(&a.term);
+  auto* bType = std::get_if<Type>(&b.term);
+  if (aType && bType) {
+    return provesTypePair(a.op, *aType, b.op, *bType);
+  }
+
   // Comparisons of two constants.
   auto* aConstant = std::get_if<Literal>(&a.term);
   auto* bConstant = std::get_if<Literal>(&b.term);
   if (aConstant && bConstant) {
-    return provesConstantPair(a.op, *aConstant, b.op, *bConstant);
+    auto result = provesConstantPair(a.op, *aConstant, b.op, *bConstant);
+    if (result != Unknown) {
+      return result;
+    }
+  }
+
+  // If we can represent both as spans, we can calculate that way. At least one
+  // must be a constant in this case, so that we know the type.
+  if (aConstant || bConstant) {
+    auto type = aConstant ? aConstant->type : bConstant->type;
+    // A constraint's "proven spans" are an over-approximation (superset) of the
+    // values for which the constraint holds (c => proven(c)), whereas its
+    // "exact spans" are the exact set of values (c <=> exact(c)), which may not
+    // exist when comparing against another local.
+    //
+    // To prove that a => b (return True), we check that b's exact spans contain
+    // a's proven spans:
+    //
+    //   a => proven(a) => exact(b) => b
+    //
+    // Using proven(b) here would be unsound because exact(b) => proven(b) goes
+    // the wrong way.
+    //
+    // To prove that a => !b (return False), however, it suffices to check that
+    // a's proven spans and b's proven spans do not overlap:
+    //
+    //   a => proven(a) => !proven(b) => !b
+    //
+    // Using proven(b) instead of exact(b) here is both more powerful (it works
+    // when b compares against a local, such as x <_u $y having proven span
+    // [0, MAX_UINT - 1]) and ensures that disjointness is symmetric between
+    // provesPair(a, b) and provesPair(b, a).
+    //
+    // Note that empty spans (from immediate contradictions such as
+    // x >_s MAX_INT) do not need special-casing: an empty proven(a) is
+    // vacuously contained in any exact(b) (returning True), and an empty
+    // proven(b) has no overlap with any proven(a) (returning False).
+    if (auto aProvenSpans = a.getProvenSpans(type)) {
+      auto bSpans = b.getSpans(type);
+      auto bProvenSpans = b.getProvenSpans(type);
+
+      if (bSpans) {
+        if (bSpans->contains(*aProvenSpans)) {
+          // b's values contains a's, e.g., b = { 0 < x < 10 } and
+          // a = { 3 < x < 7 }, so a => b.
+          return True;
+        }
+      }
+      if (bProvenSpans) {
+        if (!bProvenSpans->hasOverlap(*aProvenSpans)) {
+          // There is no overlap at all, e.g., { 0 < x < 10 } vs { 20 < x < 30
+          // }, both cannot be true and each proves the other false.
+          return False;
+        }
+      }
+    }
+  }
+
+  if (a.term == b.term) {
+    return provesTermEqualPair(a.op, b.op);
   }
 
   return Unknown;
@@ -209,11 +544,74 @@ std::optional<Constraint> fusedApproximateAndPair(const Constraint& a,
   return {};
 }
 
+bool isImmediateContradiction(const Constraint& c) {
+  using namespace Abstract;
+
+  if (auto* t = std::get_if<Type>(&c.term)) {
+    return c.op == Abstract::TypeTest && t->isNonNullableRef() &&
+           t->isBottomRef();
+  }
+
+  auto* cc = std::get_if<Literal>(&c.term);
+  if (!cc) {
+    return false;
+  }
+
+  if (!cc->type.isInteger()) {
+    return false;
+  }
+
+  auto minSigned = cc->type == Type::i32 ? std::numeric_limits<int32_t>::min()
+                                         : std::numeric_limits<int64_t>::min();
+  auto maxSigned = cc->type == Type::i32 ? std::numeric_limits<int32_t>::max()
+                                         : std::numeric_limits<int64_t>::max();
+  auto maxUnsigned = cc->type == Type::i32
+                       ? std::numeric_limits<uint32_t>::max()
+                       : std::numeric_limits<uint64_t>::max();
+
+  switch (c.op) {
+    case LtS:
+      if (cc->getInteger() == minSigned) {
+        // Less than the lowest possible number.
+        return true;
+      }
+      break;
+    case LtU:
+      if (cc->getInteger() == 0) {
+        // Less than the lowest possible number.
+        return true;
+      }
+      break;
+    case GtS:
+      if (cc->getInteger() == maxSigned) {
+        // Greater than the highest possible number.
+        return true;
+      }
+      break;
+    case GtU:
+      if (cc->getUnsigned() == maxUnsigned) {
+        // Greater than the highest possible number.
+        return true;
+      }
+      break;
+    default: {
+    }
+  }
+
+  return false;
+}
+
 } // anonymous namespace
 
 void AndedConstraintSet::approximateAnd(const Constraint& c) {
   if (provesEverything()) {
     // Nothing to add.
+    return;
+  }
+
+  // We don't store contradictions: identify them and mark us as such.
+  if (isImmediateContradiction(c)) {
+    setProvesEverything();
     return;
   }
 
@@ -233,11 +631,13 @@ void AndedConstraintSet::approximateAnd(const Constraint& c) {
       existing = *fused;
 
       // Sort to ensure we are in the right place.
-      std::sort(begin(), end());
+      std::ranges::sort(*this);
 
       return;
     }
   }
+
+  // TODO: use Spans here when possible
 
   if (size() < MaxConstraints) {
     // Insert into the right place, keeping us sorted.
@@ -400,6 +800,8 @@ bool AndedConstraintSet::approximateOr(const AndedConstraintSet& other) {
     return true;
   }
 
+  // TODO: use Spans here when possible
+
   // For more complex cases, do a detailed analysis.
   auto result = detailedApproximateOr(*this, other);
   auto changed = (result != *this);
@@ -407,22 +809,140 @@ bool AndedConstraintSet::approximateOr(const AndedConstraintSet& other) {
   return changed;
 }
 
-std::optional<LocalConstraint> LocalConstraint::parse(Expression* curr) {
-  auto parseEqZArgument =
-    [&](Expression* value) -> std::optional<LocalConstraint> {
-    if (auto* get = value->dynCast<LocalGet>()) {
-      // Canonicalize EqZ to Eq of 0.
-      auto value = Literal::makeZero(get->type);
-      return LocalConstraint{get->index, Constraint{Abstract::Eq, {value}}};
+namespace {
+
+// Internal parsing, utilizing a map of tees. We can handle tees in an
+// expression, so long as they do not interfere with each other:
+//
+//  (i32.eq
+//    (local.tee $x ..)
+//    (i32.const 10)
+//  )
+//
+// We can parse this into $x == 10, just as if we saw a local.get $x there. But
+// we cannot handle this:
+//
+//  (i32.eq
+//    (local.get $x)
+//    (local.tee $x ..)
+//  )
+//
+// Parsing this into $x == $x would be wrong: the first $x is the old value.
+// That is, fully handling tees requires a more SSA-like IR. To handle the
+// common cases we want to, we parse the code in the natural order of execution,
+// and maintain a list of local operations. A get before a tee indicates
+// possible interference.
+struct LocalOperations {
+  SmallVector<Expression*, 10> vec;
+
+  // Record all local operations in |curr| in execution order: a direct get or
+  // tee, or any nested sets in an arbitrary expression.
+  void parse(Expression* curr) {
+    auto handleNestedSets = [&](Expression* from) {
+      for (auto* nested : FindAll<LocalSet>(from).list) {
+        vec.push_back(nested);
+      }
+    };
+
+    if (auto* get = curr->dynCast<LocalGet>()) {
+      vec.push_back(get);
+      return;
     }
-    // TODO: Recursively parse and reverse a constraint
+    if (auto* set = curr->dynCast<LocalSet>()) {
+      // We are parsing expressions in a tree, not none-typed items in a block.
+      assert(set->isTee());
+
+      // We know the value of this expression - the local the tee writes to -
+      // but further sets may be nested in the value, affecting other locals.
+      handleNestedSets(set->value);
+
+      // Ignore unreachable code, so the callers don't need to handle it.
+      if (set->type != Type::unreachable) {
+        vec.push_back(set);
+      }
+      return;
+    }
+    // Unrecognized. As above, we must scan for nested sets.
+    handleNestedSets(curr);
+  }
+
+  // Check for any possible interference between locals, which would tell the
+  // caller that whatever was parsed is not valid.
+  bool hasLocalInterference() const {
+    if (vec.size() <= 1) {
+      return false;
+    }
+
+    // Process the list in detail, as interference - a get before a set of the
+    // same local - is possible. We track the read locals, and if we see a
+    // later write, that shows a problem.
+    std::unordered_set<Index> read;
+    for (auto* curr : vec) {
+      if (auto* get = curr->dynCast<LocalGet>()) {
+        read.insert(get->index);
+      } else if (auto* set = curr->dynCast<LocalSet>()) {
+        if (read.contains(set->index)) {
+          return true;
+        }
+        // Insert a read, because the tee does both a write and a read.
+        if (set->isTee()) {
+          read.insert(set->index);
+        }
+      } else {
+        WASM_UNREACHABLE("invalid local op");
+      }
+    }
+    return false;
+  }
+};
+
+// A parsed constraint on a local, together with whether it is exact or only
+// proven (analogous to exact vs. proven spans in getSpansInternal):
+//
+//  * Exact:  input <=> constraint
+//  * Proven: input => constraint
+//
+// A proven constraint is strictly weaker than |input|: we know |constraint|
+// holds whenever |input| does, so |input| can be viewed as
+// |constraint && <unknown>| (some part of |input| is not captured, so |!input|
+// does not imply |!constraint|).
+struct ParsedLocalConstraint {
+  LocalConstraint constraint;
+  enum Kind { Exact, Proven } kind;
+};
+
+// Parse a single local constraint from |curr|. On success, all local operations
+// in |curr| are recorded into |localOperations| in execution order. On failure
+// (nullopt), |localOperations| is left untouched.
+std::optional<ParsedLocalConstraint>
+localConstraintParseInternal(Expression* curr,
+                             LocalOperations& localOperations,
+                             ParsedLocalConstraint::Kind allowed) {
+  auto parseEqZArgument =
+    [&](Expression* value) -> std::optional<ParsedLocalConstraint> {
+    // Only exact constraints can be negated (for a proven-only constraint,
+    // |value => constraint|, so |!value| does not imply |!constraint|).
+    if (auto parsed = localConstraintParseInternal(
+          value, localOperations, ParsedLocalConstraint::Exact)) {
+      return ParsedLocalConstraint{parsed->constraint.negate(),
+                                   ParsedLocalConstraint::Exact};
+    }
+    if (auto local = LocalUtils::getLocal(value)) {
+      localOperations.parse(value);
+      // Canonicalize EqZ to Eq of 0.
+      auto zero = Literal::makeZero(value->type);
+      return ParsedLocalConstraint{
+        LocalConstraint{*local, Constraint{Abstract::Eq, {zero}}},
+        ParsedLocalConstraint::Exact};
+    }
     return {};
   };
 
-  if (auto* unary = curr->dynCast<Unary>()) {
-    if (Abstract::getUnary(unary->type, Abstract::EqZ) == unary->op) {
-      return parseEqZArgument(unary->value);
+  if (auto* u = curr->dynCast<Unary>()) {
+    if (Abstract::getUnary(u->value->type, Abstract::EqZ) == u->op) {
+      return parseEqZArgument(u->value);
     }
+
     return {};
   }
 
@@ -430,29 +950,93 @@ std::optional<LocalConstraint> LocalConstraint::parse(Expression* curr) {
     return parseEqZArgument(refIsNull->value);
   }
 
-  // Parse a get or a constant.
-  auto parseTerm = [&](Expression* expr) -> std::optional<Term> {
-    if (auto* get = expr->dynCast<LocalGet>()) {
-      return Term{get->index};
-    }
-    if (Properties::isSingleConstantExpression(expr)) {
-      return Term{Properties::getLiteral(expr)};
-    }
-    return {};
-  };
-
   auto parseBinaryArguments =
     [&](Abstract::Op op,
         Expression* left,
-        Expression* right) -> std::optional<LocalConstraint> {
-    // The left must be a get.
-    if (auto* get = left->dynCast<LocalGet>()) {
-      // The right can be any term.
-      if (auto value = parseTerm(right)) {
-        return LocalConstraint{get->index, Constraint{op, *value}};
+        Expression* right) -> std::optional<ParsedLocalConstraint> {
+    auto leftLocal = LocalUtils::getLocal(left);
+    auto rightLocal = LocalUtils::getLocal(right);
+    std::optional<ParsedLocalConstraint> result;
+    if (leftLocal) {
+      // For an exact constraint, the left must be a get or a tee, and the right
+      // can be any term (a local or a constant).
+      if (rightLocal) {
+        result = ParsedLocalConstraint{
+          LocalConstraint{*leftLocal, Constraint{op, {*rightLocal}}},
+          ParsedLocalConstraint::Exact};
+      } else if (Properties::isSingleConstantExpression(right)) {
+        result = ParsedLocalConstraint{
+          LocalConstraint{*leftLocal,
+                          Constraint{op, {Properties::getLiteral(right)}}},
+          ParsedLocalConstraint::Exact};
       }
     }
-    return {};
+    if (!result && allowed == ParsedLocalConstraint::Proven &&
+        (leftLocal || rightLocal) && left->type.isInteger() &&
+        left->type == right->type && Abstract::isRelationalAntisymmetric(op)) {
+      // Even if we couldn't parse an exact constraint, an integer inequality
+      // comparing a local to an arbitrary expression can still prove a one-way
+      // bound.
+      auto local = leftLocal ? *leftLocal : *rightLocal;
+      auto* other = leftLocal ? right : left;
+      auto boundOp = leftLocal ? op : Abstract::flipRelational(op);
+      auto type = left->type;
+      // If the other expression's upper bits are known to be zero then it is
+      // non-negative and at most |otherMax|, which gives a tighter upper bound
+      // (e.g. x <_u (y & 255) => x <_u 255).
+      std::optional<Literal> otherMax;
+      if (boundOp == Abstract::LtS || boundOp == Abstract::LtU ||
+          boundOp == Abstract::LeS || boundOp == Abstract::LeU) {
+        auto otherMaxBits = Bits::getMaxBits(other);
+        if (otherMaxBits < type.getByteSize() * 8) {
+          otherMax =
+            Literal::makeFromInt64(Bits::lowBitMask64(otherMaxBits), type);
+        }
+      }
+      std::optional<Literal> bound;
+      switch (boundOp) {
+        case Abstract::LtS:
+          // Even without a maximum, a strict inequality proves a non-overflow
+          // bound (e.g. x <_s expr => x <_s INT_MAX). The same for the other
+          // strict inequalities below.
+          bound = otherMax ? *otherMax : Literal::makeSignedMax(type);
+          break;
+        case Abstract::LtU:
+          bound = otherMax ? *otherMax : Literal::makeUnsignedMax(type);
+          break;
+        case Abstract::LeS:
+          // x <=_s INT_MAX would tell us nothing.
+          if (otherMax && !otherMax->isSignedMax()) {
+            bound = otherMax;
+          }
+          break;
+        case Abstract::LeU:
+          bound = otherMax;
+          break;
+        case Abstract::GtS:
+          bound = Literal::makeSignedMin(type);
+          break;
+        case Abstract::GtU:
+          bound = Literal::makeZero(type);
+          break;
+        case Abstract::GeS:
+        case Abstract::GeU:
+          // Nothing to prove here.
+          break;
+        default:
+          WASM_UNREACHABLE("unexpected op");
+      }
+      if (bound) {
+        result = ParsedLocalConstraint{
+          LocalConstraint{local, Constraint{boundOp, {*bound}}},
+          ParsedLocalConstraint::Proven};
+      }
+    }
+    if (result) {
+      localOperations.parse(left);
+      localOperations.parse(right);
+    }
+    return result;
   };
 
   if (auto* binary = curr->dynCast<Binary>()) {
@@ -467,7 +1051,7 @@ std::optional<LocalConstraint> LocalConstraint::parse(Expression* curr) {
                     Abstract::GtU,
                     Abstract::GeS,
                     Abstract::GeU}) {
-      if (Abstract::getBinary(binary->type, op) == binary->op) {
+      if (Abstract::getBinary(binary->left->type, op) == binary->op) {
         return parseBinaryArguments(op, binary->left, binary->right);
       }
     }
@@ -478,20 +1062,153 @@ std::optional<LocalConstraint> LocalConstraint::parse(Expression* curr) {
     return parseBinaryArguments(Abstract::Eq, refEq->left, refEq->right);
   }
 
+  if (auto* refTest = curr->dynCast<RefTest>()) {
+    if (auto local = LocalUtils::getLocal(refTest->ref)) {
+      localOperations.parse(refTest->ref);
+      return ParsedLocalConstraint{
+        LocalConstraint{*local,
+                        Constraint{Abstract::TypeTest, {refTest->castType}}},
+        ParsedLocalConstraint::Exact};
+    }
+    return {};
+  }
+
   return {};
 }
 
-std::optional<LocalConstraint>
-LocalConstraint::parseCondition(Expression* curr) {
-  // A get by itself is a check for not being null.
-  if (auto* get = curr->dynCast<LocalGet>()) {
-    auto value = Literal::makeZero(get->type);
-    return LocalConstraint{get->index, Constraint{Abstract::Ne, {value}}};
+} // anonymous namespace
+
+std::optional<LocalConstraint> LocalConstraint::parse(Expression* curr) {
+  LocalOperations localOperations;
+  // Only allow an exact constraint here, as we simply return it (unlike
+  // ParsedAndedConstraints which can represent hasUnknown).
+  auto ret = localConstraintParseInternal(
+    curr, localOperations, ParsedLocalConstraint::Exact);
+  if (!ret || localOperations.hasLocalInterference()) {
+    return {};
+  }
+  return ret->constraint;
+}
+
+ParsedAndedConstraints ParsedAndedConstraints::parse(Expression* curr) {
+  using namespace Match;
+
+  // The final return value.
+  ParsedAndedConstraints ret;
+
+  // We will track local operations over the entire tree we parse.
+  LocalOperations localOperations;
+
+  // Starting from |curr|, parse and recurse into sub-trees: when we see an AND,
+  // we push both children as further work.
+  SmallVector<Expression*, 4> work;
+  work.push_back(curr);
+  while (!work.empty()) {
+    auto* curr = work.back();
+    work.pop_back();
+
+    Binary* b;
+    if (matches(curr, binary(&b, Abstract::And, any(), any()))) {
+      // An AND can be recursively processed: both sides must be true. Push them
+      // in reverse order, so we process them in the natural order of execution.
+      work.push_back(b->right);
+      work.push_back(b->left);
+      continue;
+    }
+    // TODO: support OR
+
+    if (auto parsed = localConstraintParseInternal(
+          curr, localOperations, ParsedLocalConstraint::Proven)) {
+      ret.push_back(parsed->constraint);
+      if (parsed->kind == ParsedLocalConstraint::Proven) {
+        // |curr => constraint| is equivalent to
+        // |curr <=> constraint && <unknown>|: we know |constraint| holds when
+        // |curr| is true, while the uncaptured remainder acts just like an
+        // unparsed operand of an AND (setting hasUnknown and preventing
+        // negation).
+        ret.hasUnknown = true;
+      }
+      continue;
+    }
+
+    // We failed to parse this as constraints. We do still need to check for
+    // local operations that might interfere with the things we did parse,
+    // otherwise.
+    localOperations.parse(curr);
+    ret.hasUnknown = true;
+  }
+
+  if (localOperations.hasLocalInterference()) {
+    return {};
+  }
+  return ret;
+}
+
+ParsedAndedConstraints
+ParsedAndedConstraints::parseCondition(Expression* curr) {
+  // A get or tee by itself is a check for not being null.
+  if (auto local = LocalUtils::getLocal(curr)) {
+    auto value = Literal::makeZero(curr->type);
+    return {LocalConstraint{*local, Constraint{Abstract::Ne, {value}}}};
   }
 
   // Otherwise, parse normally.
   return parse(curr);
-};
+}
+
+void ParsedAndedConstraints::negate() {
+  if (empty()) {
+    return;
+  }
+
+  if (hasUnknown) {
+    // This includes things we don't know about, and don't know how to negate.
+    clear();
+    return;
+  }
+
+  // The input is a list of constraints all applying at once, A & B & C. The
+  // negation is !A | !B | !C, but we cannot express a general OR like that,
+  // except in the simple case where they all talk about the same local: then
+  // we can at least approximateOr them all into one constraint.
+  auto& self = *this;
+  for (Index i = 1; i < size(); i++) {
+    if (self[i].local != self[0].local) {
+      // They refer to different locals. Give up.
+      clear();
+      return;
+    }
+  }
+
+  // Negate them before the OR.
+  for (auto& pair : self) {
+    pair.constraint = pair.constraint.negate();
+  }
+
+  if (size() == 1) {
+    // The simple case of 1 doesn't need any more work.
+    return;
+  }
+
+  // Do the OR.
+  AndedConstraintSet anded;
+  anded.set(self[0].constraint);
+  for (Index i = 1; i < size(); i++) {
+    anded.approximateOr({self[i].constraint});
+    if (anded.provesNothing()) {
+      // We have nothing useful here.
+      clear();
+      return;
+    }
+  }
+
+  // Return only the OR'ed result.
+  auto local = self[0].local;
+  clear();
+  for (auto& c : anded) {
+    emplace_back(local, c);
+  }
+}
 
 void LocalConstraint::flip() {
   auto other = std::get<Index>(constraint.term);
@@ -514,14 +1231,12 @@ void BasicBlockConstraintMap::set(Index index,
   // We should not set values in unreachable code.
   assert(!unreachable);
 
-  // Clear the old state.
+  // Clear the old state, making us prove nothing.
   eraseStaleRefs(index);
   map.erase(index);
 
   // Apply the constraints, if there are any.
-  if (constraints.provesNothing()) {
-    setProvesNothing(index);
-  } else {
+  if (!constraints.provesNothing()) {
     for (auto& c : constraints) {
       approximateAnd(index, c);
     }
@@ -532,47 +1247,77 @@ void BasicBlockConstraintMap::set(Index index, Expression* value) {
   using namespace Match;
   using namespace Abstract;
 
+  assert(!unreachable);
+
   // Apply a constraint to a value, x = C.
   if (Properties::isSingleConstantExpression(value)) {
     auto c = Properties::getLiteral(value);
-    set(index, Constraint{Abstract::Eq, {c}});
+    set(index, Constraint{Eq, {c}});
     return;
   }
 
   // Apply a constraint to a local, x = y.
   if (auto* get = value->dynCast<LocalGet>()) {
-    set(index, Constraint{Abstract::Eq, {get->index}});
+    if (get->index != index) {
+      set(index, Constraint{Eq, {get->index}});
+    }
+    return;
+  }
+  if (auto* tee = value->dynCast<LocalSet>()) {
+    if (tee->index != index) {
+      set(index, Constraint{Eq, {tee->index}});
+    }
     return;
   }
 
   // Apply an increment of a local, x = y + 1.
   Index y;
-  if (matches(value, binary(Abstract::Add, local(&y), ival(1)))) {
-    // The local y must have old constraints that we know how to increment.
-    auto old = get(y);
+  if (matches(value, binary(Add, local(&y), ival(1)))) {
+    // The local y must have old constraints that we know how to increment and
+    // transform into new ones.
+    const auto old = get(y);
+    auto new_ = old;
+
+    // If we see an unsigned upper bound but not a lower one, we can add a
+    // lower one (if we do not overflow). That is, if we see x < 100, x++, then
+    // we can not only update x < 100 to x <= 100, but also add x > 0 (since 0
+    // is impossible after the ++). This is not possible for signed operations,
+    // since x++ does not prove x > 0 there (0 is not the only value that is
+    // <= 0).
+    bool hasUnsignedUpperBound = false;
+    Type type;
 
     // Iterate over the old constraints and increment each one.
-    for (auto iter = old.begin(); iter != old.end();) {
+    for (auto iter = new_.begin(); iter != new_.end();) {
       auto& c = *iter;
       auto* N = std::get_if<Literal>(&c.term);
       if (!N) {
         // A non-constant term, which we don't know how to increment. Simply
         // remove it: we are losing proving power here, but doing so is never
         // invalid.
-        iter = old.erase(iter);
+        iter = new_.erase(iter);
         continue;
       }
+      type = N->type;
 
       switch (c.op) {
         // x == N, x++  =>  x == N+1.
         case Eq:
           *N = N->add(Literal::makeFromInt32(1, N->type));
           break;
-        // x >= N, x++  =>  x > N
+        // x >= N, x++  =>  x > N if no overflow
         case GeS:
+          if (old.proves({LtS, {Literal::makeSignedMax(N->type)}}) != True) {
+            iter = new_.erase(iter);
+            continue;
+          }
           c.op = GtS;
           break;
         case GeU:
+          if (old.proves({LtU, {Literal::makeUnsignedMax(N->type)}}) != True) {
+            iter = new_.erase(iter);
+            continue;
+          }
           c.op = GtU;
           break;
         // x < N, x++  =>  x <= N
@@ -581,32 +1326,39 @@ void BasicBlockConstraintMap::set(Index index, Expression* value) {
           break;
         case LtU:
           c.op = LeU;
+          hasUnsignedUpperBound = true;
           break;
         // x <= N, x++ => x <= N+1 if no overflow
         case LeS:
           if (N->isSignedMax()) {
-            iter = old.erase(iter);
+            iter = new_.erase(iter);
             continue;
           }
           *N = N->add(Literal::makeFromInt32(1, N->type));
           break;
         case LeU:
           if (N->isUnsignedMax()) {
-            iter = old.erase(iter);
+            iter = new_.erase(iter);
             continue;
           }
           *N = N->add(Literal::makeFromInt32(1, N->type));
+          hasUnsignedUpperBound = true;
           break;
         default:
           // Something we don't recognize.
-          iter = old.erase(iter);
+          iter = new_.erase(iter);
           continue;
       }
 
       ++iter;
     }
 
-    set(index, old);
+    if (hasUnsignedUpperBound) {
+      // We know we did not overflow (we are bounded from above), so add x > 0.
+      new_.approximateAnd({GtU, {Literal::makeFromInt32(0, type)}});
+    }
+
+    set(index, new_);
     return;
   }
 
@@ -631,24 +1383,27 @@ bool BasicBlockConstraintMap::approximateOr(
     return true;
   }
 
-  // We only need to loop on our locals, as any local that is missing in us is
-  // one that would end up proving nothing (and get removed).
+  // Both maps are sorted by local Index. Intersect in place: for us to be able
+  // to prove something (for us to have an entry in the ORed map), there must
+  // have been an entry in both original maps.
   bool changed = false;
-  for (auto& [local, constraints] : map) {
-    changed |= constraints.approximateOr(other.get(local));
+  auto oldSize = map.size();
+  map.intersectAndFilter(other.map, [&](auto& self, const auto& other) {
+    changed |= self.value.approximateOr(other.value);
+    assert(!self.value.provesEverything());
+    // Keep only entries that prove things, as others should not be in the map.
+    return !self.value.provesNothing();
+  });
+  if (map.size() != oldSize) {
+    changed = true;
   }
 
-  // Anything that became trivial after the OR must be removed.
-  std::erase_if(map, [&](const auto& item) {
-    const auto& [local, constraints] = item;
-    // We do not store contradictions.
-    assert(!constraints.provesEverything());
-    if (constraints.provesNothing()) {
-      changed = true;
-      return true;
-    }
-    return false;
-  });
+  // We could more precisely find which locals were removed from the map, but
+  // stale refs have low overhead and no correctness cost, so just handle the
+  // common, simple case of nothing remaining, so no refs are needed.
+  if (map.empty()) {
+    refs.clear();
+  }
 
   return changed;
 }
@@ -657,8 +1412,10 @@ void BasicBlockConstraintMap::approximateAndInternal(Index index,
                                                      const Constraint& c,
                                                      bool flip,
                                                      bool isCopy) {
-  // We should not be applying constraints when already unreachable.
-  assert(!unreachable);
+  if (unreachable) {
+    // Nothing to add when already unreachable.
+    return;
+  }
 
   Constraint actual = c;
   if (flip) {
@@ -678,18 +1435,19 @@ void BasicBlockConstraintMap::approximateAndInternal(Index index,
     // If we are applying a constraint to another local, and we know that
     // local's value, propagate it. That is, if x == 42, then if we try to apply
     // y < x we instead apply y < 42, which is better.
-    auto otherConstraints = get(*other);
-    if (auto lit = otherConstraints.getLiteral()) {
-      actual.term = Term{*lit};
+    if (auto iter = map.find(*other); iter != map.end()) {
+      if (auto lit = iter->value.getLiteral()) {
+        actual.term = Term{*lit};
+      }
     }
   }
 
   // Refer to the constraints for this index. If this is the first access of
   // the local, then we insert a new item into the map, which has a default of
-  // proxesEverything, which we need to flip (provesEverything cannot otherwise
+  // provesNothing, which we need to populate (provesNothing cannot otherwise
   // be found in the map, as we never store it).
-  auto [iter, _] = map.insert({index, AndedConstraintSet::makeProvesNothing()});
-  auto& indexConstraints = iter->second;
+  auto& indexConstraints =
+    map.insert({index, AndedConstraintSet::makeProvesNothing()}).value;
   // As in ::set(), this makes the map temporarily invalid until the
   // approximateAnd, as we don't store proves-nothing in the map, normally.
 
@@ -699,6 +1457,7 @@ void BasicBlockConstraintMap::approximateAndInternal(Index index,
     // We just proved we are in unreachable code.
     unreachable = true;
     map.clear();
+    refs.clear();
     return;
   }
 
@@ -737,9 +1496,33 @@ void BasicBlockConstraintMap::approximateAndInternal(Index index,
   }
 }
 
+Result BasicBlockConstraintMap::proves(LocalConstraint condition) const {
+  // As in approximateAnd, above, if the term is a local that we know something
+  // about, propagate it. TODO: even without equality, we can add more
+  // constraints here (e.g. x < y and y < 10 can lead to proving x < 10)
+  if (auto* other = std::get_if<Index>(&condition.constraint.term)) {
+    if (*other == condition.local) {
+      // We are comparing a local to itself. The things we can prove in this
+      // case (e.g. x > x is false) do not even require the map.
+      return provesPair(Constraint{Abstract::Eq, {condition.local}},
+                        condition.constraint);
+    }
+    if (auto iter = map.find(*other); iter != map.end()) {
+      if (auto lit = iter->value.getLiteral()) {
+        condition.constraint.term = Term{*lit};
+      }
+    }
+  }
+
+  if (auto iter = map.find(condition.local); iter != map.end()) {
+    return iter->value.proves(condition.constraint);
+  }
+  return Unknown;
+}
+
 void BasicBlockConstraintMap::noteRefs(Index index, const Constraint& c) {
   if (auto* i = std::get_if<Index>(&c.term)) {
-    refs[*i].insert(index);
+    refs.insert({*i, {}}).value.insert(index);
   }
 }
 
@@ -749,11 +1532,12 @@ void BasicBlockConstraintMap::eraseStaleRefs(Index index) {
     return;
   }
 
-  auto& refIndexes = iter->second;
+  auto refIndexes = std::move(iter->value);
+  refs.erase(iter);
 
   for (auto refIndex : refIndexes) {
     if (auto iter = map.find(refIndex); iter != map.end()) {
-      auto& refConstraints = iter->second;
+      auto& refConstraints = iter->value;
       std::erase_if(refConstraints, [&](const auto& c) {
         if (auto* i = std::get_if<Index>(&c.term)) {
           if (*i == index) {
@@ -775,9 +1559,16 @@ std::ostream& operator<<(std::ostream& o, const Constraint& c) {
   if (auto* cc = std::get_if<Literal>(&c.term)) {
     o << *cc;
   } else if (auto* i = std::get_if<Index>(&c.term)) {
-    o << "Index(" << *i << ')';
+    o << "$" << *i;
+  } else if (auto* t = std::get_if<Type>(&c.term)) {
+    o << *t;
   }
   o << '}';
+  return o;
+}
+
+std::ostream& operator<<(std::ostream& o, const LocalConstraint& c) {
+  o << "LocalConstraint{$" << c.local << ", " << c.constraint << '}';
   return o;
 }
 

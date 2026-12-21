@@ -63,10 +63,23 @@ BinaryLocations::findExpression(Expression* expr) const {
   return it == spans.end() ? nullptr : &it->second;
 }
 
+WasmBinaryWriter::WasmBinaryWriter(Module* input,
+                                   BufferWithRandomAccess& o,
+                                   const PassOptions& options)
+  : wasm(input), o(o), options(options), indexes(*input) {
+  prepare();
+}
+
+WasmBinaryWriter::~WasmBinaryWriter() = default;
+
 void WasmBinaryWriter::prepare() {
+  if (options.generateStackIR) {
+    moduleStackIR = std::make_unique<ModuleStackIR>(*wasm, options);
+  }
   // Collect function types and their frequencies. Collect information in each
   // function in parallel, then merge.
-  indexedTypes = ModuleUtils::getOptimizedIndexedHeapTypes(*wasm);
+  indexedTypes =
+    ModuleUtils::getOptimizedIndexedHeapTypes(*wasm, moduleStackIR.get());
   for (Index i = 0, size = indexedTypes.types.size(); i < size; ++i) {
     if (indexedTypes.types[i].isSignature()) {
       signatureIndexes.insert({indexedTypes.types[i].getSignature(), i});
@@ -502,14 +515,16 @@ void WasmBinaryWriter::writeExpression(Expression* curr) {
   BinaryenIRToBinaryWriter(*this, o).visit(curr);
 }
 
+void WasmBinaryWriter::noteLabelNames(
+  Function* func, std::vector<std::pair<Index, Name>>& labelNames) {
+  if (!labelNames.empty()) {
+    funcLabelNames[func->name] = std::move(labelNames);
+  }
+}
+
 void WasmBinaryWriter::writeFunctions() {
   if (importInfo->getNumDefinedFunctions() == 0) {
     return;
-  }
-
-  std::optional<ModuleStackIR> moduleStackIR;
-  if (options.generateStackIR) {
-    moduleStackIR.emplace(*wasm, options);
   }
 
   auto sectionStart = startSection(BinaryConsts::Section::Code);
@@ -546,6 +561,7 @@ void WasmBinaryWriter::writeFunctions() {
       instructions = writer.getInstructionStart();
       if (debugInfo) {
         funcMappedLocals[func->name] = std::move(writer.getMappedLocals());
+        noteLabelNames(func, writer.getLabelNames());
       }
     } else {
       BinaryenIRToBinaryWriter writer(*this, o, func, sourceMap, DWARF);
@@ -553,6 +569,7 @@ void WasmBinaryWriter::writeFunctions() {
       instructions = writer.getInstructionStart();
       if (debugInfo) {
         funcMappedLocals[func->name] = std::move(writer.getMappedLocals());
+        noteLabelNames(func, writer.getLabelNames());
       }
     }
     size_t size = o.size() - start;
@@ -587,6 +604,9 @@ void WasmBinaryWriter::writeFunctions() {
         }
       }
     }
+    if (sourceMap) {
+      functionEndOffsets.push_back(o.size());
+    }
     // We need to track the function location if we are tracking the locations
     // of expressions inside it, or, if it has code annotations (the function
     // itself may be annotated, even if nothing inside it is).
@@ -614,7 +634,16 @@ void WasmBinaryWriter::writeFunctions() {
                 << "number of locals in function " << func->name << ".\n";
     }
   });
+  size_t sizeBeforeFinish = o.size();
   finishSection(sectionStart);
+  if (sourceMap) {
+    size_t sectionLEBShrink = sizeBeforeFinish - o.size();
+    if (sectionLEBShrink) {
+      for (auto& endOff : functionEndOffsets) {
+        endOff -= sectionLEBShrink;
+      }
+    }
+  }
 
   // Code annotations must come before the code section (see comment on
   // writeCodeAnnotations).
@@ -636,6 +665,9 @@ void WasmBinaryWriter::writeFunctions() {
     if (sourceMap) {
       for (auto& location : sourceMapLocations) {
         location.first += annotationsSectionSize;
+      }
+      for (auto& endOff : functionEndOffsets) {
+        endOff += annotationsSectionSize;
       }
     }
   }
@@ -680,7 +712,7 @@ void WasmBinaryWriter::writeStrings() {
   for (auto& string : allStrings) {
     sorted.push_back(string);
   }
-  std::sort(sorted.begin(), sorted.end());
+  std::ranges::sort(sorted);
   for (Index i = 0; i < sorted.size(); i++) {
     stringIndexes[sorted[i]] = i;
   }
@@ -703,8 +735,7 @@ void WasmBinaryWriter::writeStrings() {
     [[maybe_unused]] bool valid =
       String::convertWTF16ToWTF8(wtf8, string.view());
     assert(valid);
-    // TODO: Use wtf8.view() once we have C++20.
-    writeInlineString(wtf8.str());
+    writeInlineString(wtf8.view());
   }
 
   finishSection(start);
@@ -824,7 +855,7 @@ void WasmBinaryWriter::writeDataSegments() {
       writeExpression(segment->offset);
       o << int8_t(BinaryConsts::End);
     }
-    writeInlineBuffer(segment->data.data(), segment->data.size());
+    writeInlineBuffer(segment->data);
   }
   finishSection(start);
 }
@@ -1080,7 +1111,7 @@ void WasmBinaryWriter::writeNames() {
     auto check = [&](Function* curr) {
       auto numLocals = curr->getNumLocals();
       for (Index i = 0; i < numLocals; ++i) {
-        if (curr->hasLocalName(i)) {
+        if (curr->hasLocalName(i) && isLocalUsed(curr, i)) {
           functionsWithLocalNames.push_back({checked, curr});
           break;
         }
@@ -1101,7 +1132,8 @@ void WasmBinaryWriter::writeNames() {
         std::vector<std::pair<Index, Name>> localsWithNames;
         auto numLocals = func->getNumLocals();
         for (Index indexInFunc = 0; indexInFunc < numLocals; ++indexInFunc) {
-          if (func->hasLocalName(indexInFunc)) {
+          if (func->hasLocalName(indexInFunc) &&
+              isLocalUsed(func, indexInFunc)) {
             Index indexInBinary;
             auto iter = funcMappedLocals.find(func->name);
             if (iter != funcMappedLocals.end()) {
@@ -1120,7 +1152,7 @@ void WasmBinaryWriter::writeNames() {
           }
         }
         assert(localsWithNames.size());
-        std::sort(localsWithNames.begin(), localsWithNames.end());
+        std::ranges::sort(localsWithNames);
         o << U32LEB(index);
         o << U32LEB(localsWithNames.size());
         for (auto& [indexInBinary, name] : localsWithNames) {
@@ -1130,6 +1162,38 @@ void WasmBinaryWriter::writeNames() {
         emitted++;
       }
       assert(emitted == functionsWithLocalNames.size());
+      finishSubsection(substart);
+    }
+  }
+
+  // label names
+  {
+    std::vector<std::pair<Index, Function*>> functionsWithLabelNames;
+    Index checked = 0;
+    auto check = [&](Function* curr) {
+      if (funcLabelNames.contains(curr->name)) {
+        functionsWithLabelNames.push_back({checked, curr});
+      }
+      checked++;
+    };
+    ModuleUtils::iterImportedFunctions(*wasm, check);
+    ModuleUtils::iterDefinedFunctions(*wasm, check);
+    assert(checked == indexes.functionIndexes.size());
+    if (functionsWithLabelNames.size() > 0) {
+      auto substart =
+        startSubsection(BinaryConsts::CustomSections::Subsection::NameLabel);
+      o << U32LEB(functionsWithLabelNames.size());
+      for (auto& [index, func] : functionsWithLabelNames) {
+        // The labels were gathered in the order they were emitted, which is the
+        // order of the label index space.
+        auto& labels = funcLabelNames[func->name];
+        o << U32LEB(index);
+        o << U32LEB(labels.size());
+        for (auto& [labelIndex, name] : labels) {
+          o << U32LEB(labelIndex);
+          writeInlineString(name.view());
+        }
+      }
       finishSubsection(substart);
     }
   }
@@ -1301,8 +1365,11 @@ void WasmBinaryWriter::writeNames() {
       for (Index i = 0; i < relevantTypes.size(); i++) {
         auto type = relevantTypes[i];
         o << U32LEB(indexedTypes.indices[type]);
-        std::unordered_map<Index, Name>& fieldNames =
-          wasm->typeNames.at(type).fieldNames;
+        // The field indices must be in increasing order.
+        auto& fieldNameMap = wasm->typeNames.at(type).fieldNames;
+        std::vector<std::pair<Index, Name>> fieldNames(fieldNameMap.begin(),
+                                                       fieldNameMap.end());
+        std::ranges::sort(fieldNames);
         o << U32LEB(fieldNames.size());
         for (auto& [index, name] : fieldNames) {
           o << U32LEB(index);
@@ -1359,9 +1426,7 @@ void WasmBinaryWriter::writeSymbolMap() {
   file.close();
 }
 
-void WasmBinaryWriter::initializeDebugInfo() {
-  lastDebugLocation = {0, /* lineNumber = */ 1, 0, std::nullopt};
-}
+void WasmBinaryWriter::initializeDebugInfo() { lastDebugLocation.clear(); }
 
 void WasmBinaryWriter::writeSourceMapProlog() {
   *sourceMap << "{\"version\":3,";
@@ -1388,20 +1453,21 @@ void WasmBinaryWriter::writeSourceMapProlog() {
     }
   }
 
-  // Remove unused function names from 'names' field.
+  // Remove unused function/scope names from 'names' field.
   if (!wasm->debugInfoSymbolNames.empty()) {
     std::vector<std::string> newSymbolNames;
     std::map<Index, Index> oldToNewIndex;
 
-    // Collect all used symbol name indexes.
-    auto prepareIndexMap =
-      [&](const std::optional<Function::DebugLocation>& location) {
-        if (location && location->symbolNameIndex) {
-          uint32_t oldIndex = *location->symbolNameIndex;
+    // Collect all used symbol name indexes from debugLocations.
+    auto prepareIndexMap = [&](const Function::DebugLocations& locations) {
+      for (const auto& loc : locations) {
+        if (loc.symbolNameIndex) {
+          uint32_t oldIndex = *loc.symbolNameIndex;
           assert(oldIndex < wasm->debugInfoSymbolNames.size());
           oldToNewIndex[oldIndex] = 0; // placeholder
         }
-      };
+      }
+    };
     for (auto& func : wasm->functions) {
       for (auto& [_, location] : func->debugLocations) {
         prepareIndexMap(location);
@@ -1418,10 +1484,11 @@ void WasmBinaryWriter::writeSourceMapProlog() {
     }
 
     // Update all debug locations to point to the new indices.
-    auto updateIndex = [&](std::optional<Function::DebugLocation>& location) {
-      if (location && location->symbolNameIndex) {
-        uint32_t oldIndex = *location->symbolNameIndex;
-        location->symbolNameIndex = oldToNewIndex[oldIndex];
+    auto updateIndex = [&](Function::DebugLocations& locations) {
+      for (auto& loc : locations) {
+        if (loc.symbolNameIndex) {
+          loc.symbolNameIndex = oldToNewIndex[*loc.symbolNameIndex];
+        }
       }
     };
     for (auto& func : wasm->functions) {
@@ -1468,56 +1535,15 @@ void WasmBinaryWriter::writeSourceMapProlog() {
   *sourceMap << "\"mappings\":\"";
 }
 
-static void writeBase64VLQ(std::ostream& out, int32_t n) {
-  uint32_t value = n >= 0 ? n << 1 : ((-n) << 1) | 1;
-  while (1) {
-    uint32_t digit = value & 0x1F;
-    value >>= 5;
-    if (!value) {
-      // last VLQ digit -- base64 codes 'A'..'Z', 'a'..'f'
-      out << char(digit < 26 ? 'A' + digit : 'a' + digit - 26);
-      break;
-    }
-    // more VLG digit will follow -- add continuation bit (0x20),
-    // base64 codes 'g'..'z', '0'..'9', '+', '/'
-    out << char(digit < 20    ? 'g' + digit
-                : digit < 30  ? '0' + digit - 20
-                : digit == 30 ? '+'
-                              : '/');
-  }
-}
-
 void WasmBinaryWriter::writeSourceMapEpilog() {
   // write source map entries
-  size_t lastOffset = 0;
-  BinaryLocation lastFileIndex = 0;
-  BinaryLocation lastLineNumber = 1;
-  BinaryLocation lastColumnNumber = 0;
-  BinaryLocation lastSymbolNameIndex = 0;
-  for (const auto& [offset, loc] : sourceMapLocations) {
-    if (lastOffset > 0) {
-      *sourceMap << ",";
-    }
-    writeBase64VLQ(*sourceMap, int32_t(offset - lastOffset));
-    lastOffset = offset;
-    if (loc) {
-      writeBase64VLQ(*sourceMap, int32_t(loc->fileIndex - lastFileIndex));
-      lastFileIndex = loc->fileIndex;
-
-      writeBase64VLQ(*sourceMap, int32_t(loc->lineNumber - lastLineNumber));
-      lastLineNumber = loc->lineNumber;
-
-      writeBase64VLQ(*sourceMap, int32_t(loc->columnNumber - lastColumnNumber));
-      lastColumnNumber = loc->columnNumber;
-
-      if (loc->symbolNameIndex) {
-        writeBase64VLQ(*sourceMap,
-                       int32_t(*loc->symbolNameIndex - lastSymbolNameIndex));
-        lastSymbolNameIndex = *loc->symbolNameIndex;
-      }
-    }
-  }
-  *sourceMap << "\"}";
+  SourceMapWriter::writeMappings(*sourceMap, sourceMapLocations);
+  *sourceMap << "\"";
+  SourceMapWriter::writeScopesAndRanges(*sourceMap,
+                                        sourceMapLocations,
+                                        functionEndOffsets,
+                                        wasm->debugInfoFileNames.size());
+  *sourceMap << "}";
 }
 
 void WasmBinaryWriter::writeLateCustomSections() {
@@ -1685,12 +1711,12 @@ void WasmBinaryWriter::writeDylinkSection() {
     finishSubsection(substart);
   }
 
-  writeData(wasm->dylinkSection->tail.data(), wasm->dylinkSection->tail.size());
+  writeData(wasm->dylinkSection->tail);
   finishSection(start);
 }
 
-void WasmBinaryWriter::writeDebugLocation(const Function::DebugLocation& loc) {
-  if (loc == lastDebugLocation) {
+void WasmBinaryWriter::writeDebugLocation(const Function::DebugLocations& loc) {
+  if (loc.empty() || loc == lastDebugLocation) {
     return;
   }
   auto offset = o.size();
@@ -1712,7 +1738,7 @@ void WasmBinaryWriter::writeNoDebugLocation() {
     sourceMapLocations.emplace_back(o.size(), nullptr);
 
     // Initialize the state of debug info to indicate there is no current
-    // debug info relevant. This sets |lastDebugLocation| to a dummy value,
+    // debug info relevant. This sets |lastDebugLocation| to an empty vector,
     // so that later places with debug info can see that they differ from
     // it (without this, if we had some debug info, then a nullptr for none,
     // and then the same debug info, we could get confused).
@@ -1726,9 +1752,9 @@ void WasmBinaryWriter::writeSourceMapLocation(Expression* curr,
 
   auto& debugLocations = func->debugLocations;
   auto iter = debugLocations.find(curr);
-  if (iter != debugLocations.end() && iter->second) {
+  if (iter != debugLocations.end() && !iter->second.empty()) {
     // There is debug information here, write it out.
-    writeDebugLocation(*(iter->second));
+    writeDebugLocation(iter->second);
   } else {
     // This expression has no debug location.
     writeNoDebugLocation();
@@ -1794,6 +1820,7 @@ std::optional<BufferWithRandomAccess> WasmBinaryWriter::writeCodeAnnotations() {
   append(getJSCalledHintsBuffer());
   append(getIdempotentHintsBuffer());
   append(getToolchainInlineHintsBuffer());
+  append(getNoReturnHintsBuffer());
   return ret;
 }
 
@@ -1860,9 +1887,8 @@ std::optional<BufferWithRandomAccess> WasmBinaryWriter::writeExpressionHints(
     funcHints.func = func->name;
 
     // Hints must be sorted by increasing binary offset.
-    std::sort(
-      funcHints.exprHints.begin(),
-      funcHints.exprHints.end(),
+    std::ranges::sort(
+      funcHints.exprHints,
       [](const ExprHint& a, const ExprHint& b) { return a.offset < b.offset; });
 
     funcHintsVec.emplace_back(std::move(funcHints));
@@ -1965,9 +1991,14 @@ WasmBinaryWriter::getToolchainInlineHintsBuffer() {
   WRITE_I7_HINT(Annotations::ToolchainInlineHint, toolchainInline);
 }
 
-void WasmBinaryWriter::writeData(const char* data, size_t size) {
-  for (size_t i = 0; i < size; i++) {
-    o << int8_t(data[i]);
+std::optional<BufferWithRandomAccess>
+WasmBinaryWriter::getNoReturnHintsBuffer() {
+  WRITE_BOOLEAN_HINT(Annotations::NoReturnHint, noReturn);
+}
+
+void WasmBinaryWriter::writeData(std::span<const char> data) {
+  for (char c : data) {
+    o << int8_t(c);
   }
 }
 
@@ -1975,16 +2006,20 @@ void WasmBinaryWriter::writeInlineString(std::string_view name) {
   o.writeInlineString(name);
 }
 
-void WasmBinaryWriter::writeInlineBuffer(const char* data, size_t size) {
-  o << U32LEB(size);
-  writeData(data, size);
+void WasmBinaryWriter::writeInlineBuffer(std::span<const char> data) {
+  o << U32LEB(data.size());
+  writeData(data);
+}
+
+bool WasmBinaryWriter::isLocalUsed(Function* func, Index local) const {
+  return !moduleStackIR || moduleStackIR->isLocalUsed(func, local);
 }
 
 void WasmBinaryWriter::writeType(Type type) {
   type = type.asWrittenGivenFeatures(wasm->features);
   if (type.isRef()) {
     auto heapType = type.getHeapType();
-    if (type.isNullable() && heapType.isBasic() && !heapType.isShared()) {
+    if (type.isNullableRef() && heapType.isBasic() && !heapType.isShared()) {
       switch (heapType.getBasic(Unshared)) {
         case HeapType::ext:
           o << S32LEB(BinaryConsts::EncodedType::externref);
@@ -2039,7 +2074,7 @@ void WasmBinaryWriter::writeType(Type type) {
           return;
       }
     }
-    if (type.isNullable()) {
+    if (type.isNullableRef()) {
       o << S32LEB(BinaryConsts::EncodedType::nullable);
     } else {
       o << S32LEB(BinaryConsts::EncodedType::nonnullable);
@@ -2075,8 +2110,12 @@ void WasmBinaryWriter::writeType(Type type) {
   o << S32LEB(ret);
 }
 
-void WasmBinaryWriter::writeHeapType(HeapType type, Exactness exactness) {
-  type = type.asWrittenGivenFeatures(wasm->features);
+void WasmBinaryWriter::writeHeapType(HeapType type,
+                                     Exactness exactness,
+                                     bool generalize) {
+  if (generalize) {
+    type = type.asWrittenGivenFeatures(wasm->features);
+  }
   if (!wasm->features.hasCustomDescriptors()) {
     exactness = Inexact;
   }
@@ -2224,7 +2263,8 @@ void WasmBinaryReader::preScan() {
           sectionName == Annotations::RemovableIfUnusedHint ||
           sectionName == Annotations::JSCalledHint ||
           sectionName == Annotations::IdempotentHint ||
-          sectionName == Annotations::ToolchainInlineHint) {
+          sectionName == Annotations::ToolchainInlineHint ||
+          sectionName == Annotations::NoReturnHint) {
         // Code annotations require code locations.
         // TODO: We could note which functions require code locations, as an
         //       optimization.
@@ -2397,6 +2437,9 @@ void WasmBinaryReader::readCustomSection(size_t payloadLen) {
       AnnotationSectionInfo{pos, [this, payloadLen]() {
                               this->readToolchainInlineHints(payloadLen);
                             }});
+  } else if (sectionName == Annotations::NoReturnHint) {
+    deferredAnnotationSections.push_back(AnnotationSectionInfo{
+      pos, [this, payloadLen]() { this->readNoReturnHints(payloadLen); }});
   } else {
     // an unfamiliar custom section
     if (sectionName.equals(BinaryConsts::CustomSections::Linking)) {
@@ -2634,7 +2677,7 @@ Signature WasmBinaryReader::getBlockType() {
   // Single value types are negative; signature indices are non-negative.
   auto code = getS32LEB();
   if (code >= 0) {
-    return getSignatureByTypeIndex(code);
+    return getSignatureTypeByIndex(code).getSignature();
   }
   if (code == BinaryConsts::EncodedType::Empty) {
     return Signature();
@@ -3265,7 +3308,7 @@ std::unique_ptr<Tag> WasmBinaryReader::readTagImport(Name module, Name base) {
   Builder builder(wasm);
   getInt8(); // Reserved 'attribute' field
   auto index = getU32LEB();
-  auto curr = builder.makeTag("", getSignatureByTypeIndex(index));
+  auto curr = builder.makeTag("", getSignatureTypeByIndex(index));
   curr->module = module;
   curr->base = base;
   return curr;
@@ -3374,6 +3417,25 @@ void WasmBinaryReader::setLocalNames(Function& func, Index i) {
   }
 }
 
+void WasmBinaryReader::setLabelNames(Index i) {
+  if (auto it = labelNames.find(i); it != labelNames.end()) {
+    currLabelNames = &it->second;
+  } else {
+    currLabelNames = nullptr;
+  }
+  nextLabelIndex = 0;
+}
+
+Name WasmBinaryReader::getNextLabelName() {
+  auto index = nextLabelIndex++;
+  if (currLabelNames) {
+    if (auto it = currLabelNames->find(index); it != currLabelNames->end()) {
+      return it->second;
+    }
+  }
+  return Name();
+}
+
 void WasmBinaryReader::readFunctionSignatures() {
   size_t num = getU32LEB();
   auto numImports = wasm.functions.size();
@@ -3392,14 +3454,20 @@ void WasmBinaryReader::readFunctionSignatures() {
                 << index << '\n';
     }
   }
+  // Likewise for the label names subsection.
+  for (auto& [index, labels] : labelNames) {
+    if (index >= num + numImports) {
+      std::cerr << "warning: function index out of bounds in name section: "
+                   "labels at index "
+                << index << '\n';
+    }
+  }
   for (size_t i = 0; i < num; i++) {
     auto [name, isExplicit] = getOrMakeName(
       functionNames, numImports + i, makeName("", i), usedFunctionNames);
     auto index = getU32LEB();
-    HeapType type = getTypeByIndex(index);
+    HeapType type = getSignatureTypeByIndex(index);
     functionTypes.push_back(type);
-    // Check that the type is a signature.
-    getSignatureByTypeIndex(index);
     auto func = Builder(wasm).makeFunction(
       name, Type(type, NonNullable, Exact), {}, nullptr);
     func->hasExplicitName = isExplicit;
@@ -3422,12 +3490,12 @@ HeapType WasmBinaryReader::getTypeByFunctionIndex(Index index) {
   return functionTypes[index];
 }
 
-Signature WasmBinaryReader::getSignatureByTypeIndex(Index index) {
+HeapType WasmBinaryReader::getSignatureTypeByIndex(Index index) {
   auto heapType = getTypeByIndex(index);
   if (!heapType.isSignature()) {
     throwError("invalid signature type " + heapType.toString());
   }
-  return heapType.getSignature();
+  return heapType;
 }
 
 Signature WasmBinaryReader::getSignatureByFunctionIndex(Index index) {
@@ -3471,6 +3539,7 @@ void WasmBinaryReader::readFunctions() {
       func->funcLocation.instructions = pos - codeSectionLocation;
     }
     setLocalNames(*func, numFuncImports + i);
+    setLabelNames(numFuncImports + i);
     {
       // Process the function body. Even if we are skipping function bodies we
       // need to not skip the start function. That contains important code for
@@ -3504,12 +3573,25 @@ void WasmBinaryReader::readFunctions() {
         if (!builder.empty()) {
           throwError("expected function end");
         }
+        if (currLabelNames) {
+          // Check that the labels named in the name section actually exist.
+          Index maxIndex = 0;
+          for (auto& [index, name] : *currLabelNames) {
+            maxIndex = std::max(maxIndex, index);
+          }
+          if (maxIndex >= nextLabelIndex) {
+            std::cerr << "warning: label index out of bounds in name section: "
+                      << maxIndex << " in function " << (numFuncImports + i)
+                      << '\n';
+          }
+        }
       }
     }
 
     sourceMapReader.finishFunction();
     TypeUpdating::handleNonDefaultableLocals(func.get(), wasm);
     currFunction = nullptr;
+    currLabelNames = nullptr;
   }
 }
 
@@ -3538,36 +3620,44 @@ void WasmBinaryReader::readVars() {
 }
 
 Result<> WasmBinaryReader::readLoad(unsigned bytes, bool signed_, Type type) {
-  auto [mem, align, offset, backing] = getMemarg();
-  if (backing == BackingType::Array) {
-    HeapType arrayType = getIndexedHeapType();
+  auto [mem, align, offset, arrayType] = getMemarg();
+  if (arrayType) {
     return builder.makeArrayLoad(
-      arrayType, bytes, signed_, offset, align, type);
+      *arrayType, bytes, signed_, offset, align, type);
   }
   return builder.makeLoad(bytes, signed_, offset, align, type, mem);
 }
 
 Result<> WasmBinaryReader::readStore(unsigned bytes, Type type) {
-  auto [mem, align, offset, backing] = getMemarg();
-  if (backing == BackingType::Array) {
-    HeapType arrayType = getIndexedHeapType();
-    return builder.makeArrayStore(arrayType, bytes, offset, align, type);
+  auto [mem, align, offset, arrayType] = getMemarg();
+  if (arrayType) {
+    return builder.makeArrayStore(*arrayType, bytes, offset, align, type);
   }
   return builder.makeStore(bytes, offset, align, type, mem);
 }
 
 Result<> WasmBinaryReader::readInst() {
-  if (auto loc = sourceMapReader.readDebugLocationAt(pos)) {
+  if (auto loc = sourceMapReader.readDebugLocationAt(pos); !loc.empty()) {
     builder.setDebugLocation(loc);
   }
   uint8_t code = getInt8();
   switch (code) {
-    case BinaryConsts::Block:
-      return builder.makeBlock(Name(), getBlockType());
-    case BinaryConsts::If:
-      return builder.makeIf(Name(), getBlockType());
-    case BinaryConsts::Loop:
-      return builder.makeLoop(Name(), getBlockType());
+    case BinaryConsts::Block: {
+      auto name = getNextLabelName();
+      return builder.makeBlock(name, getBlockType());
+    }
+    case BinaryConsts::If: {
+      // An `if` cannot hold a name in Binaryen IR, so only use the name if we
+      // end up needing a label anyhow.
+      auto name = getNextLabelName();
+      auto result = builder.makeIf(Name(), getBlockType());
+      builder.setScopeNameHint(name);
+      return result;
+    }
+    case BinaryConsts::Loop: {
+      auto name = getNextLabelName();
+      return builder.makeLoop(name, getBlockType());
+    }
     case BinaryConsts::Br:
       return builder.makeBreak(getU32LEB(), false);
     case BinaryConsts::BrIf:
@@ -3655,9 +3745,14 @@ Result<> WasmBinaryReader::readInst() {
       return builder.makeTableGet(getTableName(getU32LEB()));
     case BinaryConsts::TableSet:
       return builder.makeTableSet(getTableName(getU32LEB()));
-    case BinaryConsts::Try:
-      return builder.makeTry(Name(), getBlockType());
+    case BinaryConsts::Try: {
+      // A `try` can hold a name in the IR, like a block or a loop.
+      auto name = getNextLabelName();
+      return builder.makeTry(name, getBlockType());
+    }
     case BinaryConsts::TryTable: {
+      // As with `if`, only use the name if we end up needing a label.
+      auto name = getNextLabelName();
       auto type = getBlockType();
       std::vector<Name> tags;
       std::vector<Index> labels;
@@ -3674,7 +3769,9 @@ Result<> WasmBinaryReader::readInst() {
         isRefs.push_back(code == BinaryConsts::CatchRef ||
                          code == BinaryConsts::CatchAllRef);
       }
-      return builder.makeTryTable(Name(), type, tags, labels, isRefs);
+      auto result = builder.makeTryTable(Name(), type, tags, labels, isRefs);
+      builder.setScopeNameHint(name);
+      return result;
     }
     case BinaryConsts::Throw:
       return builder.makeThrow(getTagName(getU32LEB()));
@@ -3953,105 +4050,111 @@ Result<> WasmBinaryReader::readInst() {
       auto op = getU32LEB();
       switch (op) {
         case BinaryConsts::I32AtomicLoad8U: {
-          // TODO: pass align through for validation.
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(1, offset, Type::i32, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            1, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicLoad16U: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(2, offset, Type::i32, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            2, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicLoad: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(4, offset, Type::i32, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            4, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicLoad8U: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(1, offset, Type::i64, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            1, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicLoad16U: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(2, offset, Type::i64, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            2, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicLoad32U: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(4, offset, Type::i64, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            4, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicLoad: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicLoad(8, offset, Type::i64, mem, memoryOrder);
+          return builder.makeAtomicLoad(
+            8, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicStore8: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            1, offset, Type::i32, mem, memoryOrder);
+            1, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicStore16: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            2, offset, Type::i32, mem, memoryOrder);
+            2, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicStore: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            4, offset, Type::i32, mem, memoryOrder);
+            4, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicStore8: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            1, offset, Type::i64, mem, memoryOrder);
+            1, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicStore16: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            2, offset, Type::i64, mem, memoryOrder);
+            2, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicStore32: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            4, offset, Type::i64, mem, memoryOrder);
+            4, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicStore: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
           return builder.makeAtomicStore(
-            8, offset, Type::i64, mem, memoryOrder);
+            8, offset, align, Type::i64, mem, memoryOrder);
         }
 
 #define RMW(op)                                                                \
   case BinaryConsts::I32AtomicRMW##op: {                                       \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 4, offset, Type::i32, mem, memoryOrder);                        \
+      RMW##op, 4, offset, align, Type::i32, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I32AtomicRMW##op##8U: {                                   \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 1, offset, Type::i32, mem, memoryOrder);                        \
+      RMW##op, 1, offset, align, Type::i32, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I32AtomicRMW##op##16U: {                                  \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 2, offset, Type::i32, mem, memoryOrder);                        \
+      RMW##op, 2, offset, align, Type::i32, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I64AtomicRMW##op: {                                       \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 8, offset, Type::i64, mem, memoryOrder);                        \
+      RMW##op, 8, offset, align, Type::i64, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I64AtomicRMW##op##8U: {                                   \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 1, offset, Type::i64, mem, memoryOrder);                        \
+      RMW##op, 1, offset, align, Type::i64, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I64AtomicRMW##op##16U: {                                  \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 2, offset, Type::i64, mem, memoryOrder);                        \
+      RMW##op, 2, offset, align, Type::i64, mem, memoryOrder);                 \
   }                                                                            \
   case BinaryConsts::I64AtomicRMW##op##32U: {                                  \
     auto [mem, align, offset, memoryOrder] = getRMWMemarg();                   \
     return builder.makeAtomicRMW(                                              \
-      RMW##op, 4, offset, Type::i64, mem, memoryOrder);                        \
+      RMW##op, 4, offset, align, Type::i64, mem, memoryOrder);                 \
   }
 
           RMW(Add);
@@ -4064,49 +4167,49 @@ Result<> WasmBinaryReader::readInst() {
         case BinaryConsts::I32AtomicCmpxchg: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            4, offset, Type::i32, mem, memoryOrder);
+            4, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicCmpxchg8U: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            1, offset, Type::i32, mem, memoryOrder);
+            1, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicCmpxchg16U: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            2, offset, Type::i32, mem, memoryOrder);
+            2, offset, align, Type::i32, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicCmpxchg: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            8, offset, Type::i64, mem, memoryOrder);
+            8, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicCmpxchg8U: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            1, offset, Type::i64, mem, memoryOrder);
+            1, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicCmpxchg16U: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            2, offset, Type::i64, mem, memoryOrder);
+            2, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I64AtomicCmpxchg32U: {
           auto [mem, align, offset, memoryOrder] = getRMWMemarg();
           return builder.makeAtomicCmpxchg(
-            4, offset, Type::i64, mem, memoryOrder);
+            4, offset, align, Type::i64, mem, memoryOrder);
         }
         case BinaryConsts::I32AtomicWait: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicWait(Type::i32, offset, mem);
+          return builder.makeAtomicWait(Type::i32, offset, align, mem);
         }
         case BinaryConsts::I64AtomicWait: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicWait(Type::i64, offset, mem);
+          return builder.makeAtomicWait(Type::i64, offset, align, mem);
         }
         case BinaryConsts::AtomicNotify: {
           auto [mem, align, offset, memoryOrder] = getAtomicMemarg();
-          return builder.makeAtomicNotify(offset, mem);
+          return builder.makeAtomicNotify(offset, align, mem);
         }
         case BinaryConsts::AtomicFence: {
           MemoryOrder order = getMemoryOrder(/*isRMW=*/false);
@@ -4194,6 +4297,9 @@ Result<> WasmBinaryReader::readInst() {
         }
         case BinaryConsts::WaitqueueNew: {
           return builder.makeWaitqueueNew();
+        }
+        case BinaryConsts::Publish: {
+          return builder.makePublish();
         }
       }
       return Err{"unknown atomic operation " + std::to_string(op)};
@@ -5052,6 +5158,8 @@ Result<> WasmBinaryReader::readInst() {
           return builder.makeStringNew(StringNewWTF16Array);
         case BinaryConsts::StringFromCodePoint:
           return builder.makeStringNew(StringNewFromCodePoint);
+        case BinaryConsts::StringFromCharCode:
+          return builder.makeStringNew(StringNewFromCharCode);
         case BinaryConsts::StringAsWTF16:
           // This turns into nothing because we do not represent stringviews in
           // the IR.
@@ -5074,9 +5182,9 @@ Result<> WasmBinaryReader::readInst() {
           return builder.makeStringTest();
         case BinaryConsts::StringCompare:
           return builder.makeStringEq(StringEqCompare);
-        case BinaryConsts::StringViewWTF16GetCodePoint:
+        case BinaryConsts::StringWTF16Get:
           return builder.makeStringWTF16Get();
-        case BinaryConsts::StringViewWTF16Slice:
+        case BinaryConsts::StringSliceWTF:
           return builder.makeStringSliceWTF();
         case BinaryConsts::AnyConvertExtern:
           return builder.makeRefAs(AnyConvertExtern);
@@ -5158,8 +5266,7 @@ void WasmBinaryReader::readStrings() {
     if (!String::convertWTF8ToWTF16(wtf16, string.view())) {
       throwError("invalid string constant");
     }
-    // TODO: Use wtf16.view() once we have C++20.
-    strings.push_back(wtf16.str());
+    strings.push_back(wtf16.view());
   }
 }
 
@@ -5343,8 +5450,16 @@ void WasmBinaryReader::readElementSegments() {
 
     if (isDeclarative) {
       // Declared segments are needed in wasm text and binary, but not in
-      // Binaryen IR; skip over the segment
-      [[maybe_unused]] auto type = getU32LEB();
+      // Binaryen IR; skip over the segment.
+      if (usesExpressions) {
+        [[maybe_unused]] auto type = getType();
+      } else {
+        auto elemKind = getU32LEB();
+        if (elemKind != 0x0) {
+          throwError("unexpected passive segment elemkind, expected 0, got " +
+                     std::to_string(elemKind));
+        }
+      }
       auto num = getU32LEB();
       for (Index i = 0; i < num; i++) {
         if (usesExpressions) {
@@ -5379,7 +5494,8 @@ void WasmBinaryReader::readElementSegments() {
       } else {
         auto elemKind = getU32LEB();
         if (elemKind != 0x0) {
-          throwError("Invalid kind (!= funcref(0)) since !usesExpressions.");
+          throwError("unexpected passive segment elemkind, expected 0, got " +
+                     std::to_string(elemKind));
         }
       }
     }
@@ -5415,7 +5531,7 @@ void WasmBinaryReader::readTags() {
     auto [name, isExplicit] = getOrMakeName(
       tagNames, numImports + i, makeName("tag$", i), usedTagNames);
     auto typeIndex = getU32LEB();
-    auto tag = Builder::makeTag(name, getSignatureByTypeIndex(typeIndex));
+    auto tag = Builder::makeTag(name, getSignatureTypeByIndex(typeIndex));
     tag->hasExplicitName = isExplicit;
     wasm.addTag(std::move(tag));
   }
@@ -5477,6 +5593,19 @@ void WasmBinaryReader::readNames(size_t sectionPos, size_t payloadLen) {
           auto rawName = getInlineString();
           auto name = processor.process(rawName);
           localNames[funcIndex][localIndex] = name;
+        }
+      }
+    } else if (nameType == Subsection::NameLabel) {
+      auto numFuncs = getU32LEB();
+      for (size_t i = 0; i < numFuncs; i++) {
+        auto funcIndex = getU32LEB();
+        auto numLabels = getU32LEB();
+        NameProcessor processor;
+        for (size_t j = 0; j < numLabels; j++) {
+          auto labelIndex = getU32LEB();
+          auto rawName = getInlineString();
+          auto name = processor.process(rawName);
+          labelNames[funcIndex][labelIndex] = name;
         }
       }
     } else if (nameType == Subsection::NameType) {
@@ -5853,12 +5982,16 @@ void WasmBinaryReader::readToolchainInlineHints(size_t payloadLen) {
   READ_I7_HINT(Annotations::ToolchainInlineHint, toolchainInline);
 }
 
-std::tuple<Address, Address, Index, MemoryOrder, BackingType>
+void WasmBinaryReader::readNoReturnHints(size_t payloadLen) {
+  READ_BOOLEAN_HINT(Annotations::NoReturnHint, noReturn);
+}
+
+std::tuple<Address, Address, Index, MemoryOrder, std::optional<HeapType>>
 WasmBinaryReader::readMemoryAccess(bool isAtomic, bool isRMW) {
   auto rawAlignment = getU32LEB();
-  BackingType backing = BackingType::Memory;
   Index memIdx = 0;
   Address offset = 0;
+  std::optional<HeapType> arrayType;
 
   bool hasMemoryOrder = rawAlignment & BinaryConsts::HasMemoryOrderMask;
   if (hasMemoryOrder && !isAtomic) {
@@ -5876,8 +6009,8 @@ WasmBinaryReader::readMemoryAccess(bool isAtomic, bool isRMW) {
     rawAlignment = rawAlignment & ~BinaryConsts::HasMemoryIndexMask;
   }
 
-  if (rawAlignment & BinaryConsts::HasBackingArrayMask) {
-    backing = BackingType::Array;
+  bool hasBackingArray = rawAlignment & BinaryConsts::HasBackingArrayMask;
+  if (hasBackingArray) {
     // Clear the bit before we parse alignment
     rawAlignment = rawAlignment & ~BinaryConsts::HasBackingArrayMask;
   }
@@ -5890,7 +6023,14 @@ WasmBinaryReader::readMemoryAccess(bool isAtomic, bool isRMW) {
   MemoryOrder memoryOrder =
     isAtomic ? MemoryOrder::SeqCst : MemoryOrder::Unordered;
 
-  if (backing == BackingType::Memory) {
+  if (hasBackingArray) {
+    if (hasMemIdx || hasMemoryOrder) {
+      throwError(
+        "Memory index and memory order are not allowed for array backing.");
+    }
+    arrayType = getIndexedHeapType();
+    offset = getU32LEB();
+  } else {
     if (hasMemIdx) {
       memIdx = getU32LEB();
     }
@@ -5902,40 +6042,33 @@ WasmBinaryReader::readMemoryAccess(bool isAtomic, bool isRMW) {
     }
     auto* memory = wasm.memories[memIdx].get();
     offset = memory->addressType == Type::i32 ? getU32LEB() : getU64LEB();
-  } else if (backing == BackingType::Array) {
-    if (hasMemIdx || hasMemoryOrder) {
-      throwError(
-        "Memory index and memory order are not allowed for array backing.");
-    }
-    offset = getU32LEB();
-  } else {
-    WASM_UNREACHABLE("Invalid backing type");
   }
 
-  return {alignment, offset, memIdx, memoryOrder, backing};
+  return {alignment, offset, memIdx, memoryOrder, arrayType};
 }
 
 std::tuple<Name, Address, Address, MemoryOrder>
 WasmBinaryReader::getAtomicMemarg() {
-  auto [alignment, offset, memIdx, memoryOrder, backing] =
+  auto [alignment, offset, memIdx, memoryOrder, arrayType] =
     readMemoryAccess(/*isAtomic=*/true, /*isRMW=*/false);
   return {getMemoryName(memIdx), alignment, offset, memoryOrder};
 }
 
 std::tuple<Name, Address, Address, MemoryOrder>
 WasmBinaryReader::getRMWMemarg() {
-  auto [alignment, offset, memIdx, memoryOrder, backing] =
+  auto [alignment, offset, memIdx, memoryOrder, arrayType] =
     readMemoryAccess(/*isAtomic=*/true, /*isRMW=*/true);
   return {getMemoryName(memIdx), alignment, offset, memoryOrder};
 }
 
-std::tuple<Name, Address, Address, BackingType> WasmBinaryReader::getMemarg() {
-  auto [alignment, offset, memIdx, memoryOrder, backing] =
+std::tuple<Name, Address, Address, std::optional<HeapType>>
+WasmBinaryReader::getMemarg() {
+  auto [alignment, offset, memIdx, memoryOrder, arrayType] =
     readMemoryAccess(/*isAtomic=*/false, /*isRMW=*/false);
-  if (backing == BackingType::Array) {
-    return {Name(), alignment, offset, backing};
+  if (arrayType) {
+    return {Name(), alignment, offset, arrayType};
   }
-  return {getMemoryName(memIdx), alignment, offset, backing};
+  return {getMemoryName(memIdx), alignment, offset, std::nullopt};
 }
 
 MemoryOrder WasmBinaryReader::getMemoryOrder(bool isRMW) {

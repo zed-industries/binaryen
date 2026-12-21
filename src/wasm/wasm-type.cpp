@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <ranges>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -201,8 +202,8 @@ protected:
   void scanType(Type* type) {
     if (type->isTuple()) {
       auto& types = const_cast<Tuple&>(type->getTuple());
-      for (auto it = types.rbegin(); it != types.rend(); ++it) {
-        taskList.push_back(Task::scan(&*it));
+      for (auto& t : std::views::reverse(types)) {
+        taskList.push_back(Task::scan(&t));
       }
     }
   }
@@ -222,8 +223,8 @@ protected:
         break;
       case HeapTypeKind::Struct: {
         auto& fields = info->struct_.fields;
-        for (auto field = fields.rbegin(); field != fields.rend(); ++field) {
-          taskList.push_back(Task::scan(&field->type));
+        for (auto& field : std::views::reverse(fields)) {
+          taskList.push_back(Task::scan(&field.type));
         }
         break;
       }
@@ -557,7 +558,7 @@ bool Type::isDefaultable() const {
     }
     return true;
   }
-  return isConcrete() && !isNonNullable();
+  return isConcrete() && !isNonNullableRef();
 }
 
 bool Type::isCastable() const { return isRef() && getHeapType().isCastable(); }
@@ -681,7 +682,7 @@ bool Type::isSubType(Type a, Type b) {
   if (!a.isRef() || !b.isRef()) {
     return false;
   }
-  if (a.isNullable() && !b.isNullable()) {
+  if (a.isNullableRef() && !b.isNullableRef()) {
     return false;
   }
   auto heapTypeA = a.getHeapType();
@@ -738,7 +739,7 @@ Type Type::getLeastUpperBound(Type a, Type b) {
     auto heapTypeB = b.getHeapType();
     if (auto heapType = HeapType::getLeastUpperBound(heapTypeA, heapTypeB)) {
       auto nullability =
-        (a.isNullable() || b.isNullable()) ? Nullable : NonNullable;
+        (a.isNullableRef() || b.isNullableRef()) ? Nullable : NonNullable;
       // If one heap type is bottom, then the exactness comes from the other
       // heap type. Otherwise, the LUB can only be exact if both of the inputs
       // are the same exact heap type.
@@ -780,7 +781,7 @@ Type Type::getGreatestLowerBound(Type a, Type b) {
     return Type::unreachable;
   }
   auto nullability =
-    (a.isNonNullable() || b.isNonNullable()) ? NonNullable : Nullable;
+    (a.isNonNullableRef() || b.isNonNullableRef()) ? NonNullable : Nullable;
   auto exactness = (a.isExact() || b.isExact()) ? Exact : Inexact;
   HeapType heapType;
   if (HeapType::isSubType(heapA, heapB)) {
@@ -1294,7 +1295,8 @@ FeatureSet HeapType::getFeatures() const {
             return;
           case HeapType::waitqueue:
           case HeapType::nowaitqueue:
-            feats |= FeatureSet::ReferenceTypes | FeatureSet::SharedEverything;
+            feats |= FeatureSet::ReferenceTypes | FeatureSet::GC |
+                     FeatureSet::SharedEverything;
             return;
           case HeapType::noext:
           case HeapType::nofunc:
@@ -1467,6 +1469,8 @@ std::ostream& operator<<(std::ostream& os,
       return os << "Shared types require shared-everything";
     case TypeBuilder::ErrorReasonKind::InvalidStringType:
       return os << "String types require strings feature";
+    case TypeBuilder::ErrorReasonKind::InvalidSIMDType:
+      return os << "SIMD types require SIMD feature";
     case TypeBuilder::ErrorReasonKind::InvalidUnsharedField:
       return os << "Heap type has an invalid unshared field";
     case TypeBuilder::ErrorReasonKind::NonStructDescribes:
@@ -1487,6 +1491,8 @@ std::ostream& operator<<(std::ostream& os,
       return os << "Heap type describes an invalid unshared type";
     case TypeBuilder::ErrorReasonKind::RequiresCustomDescriptors:
       return os << "custom descriptors required but not enabled";
+    case TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality:
+      return os << "Descriptor and described types have mismatched finality";
     case TypeBuilder::ErrorReasonKind::RecGroupCollision:
       return os
              << "distinct rec groups would be identical after binary writing";
@@ -1563,7 +1569,7 @@ std::ostream& TypePrinter::print(Type type) {
     print(type.getTuple());
   } else if (type.isRef()) {
     auto heapType = type.getHeapType();
-    if (type.isNullable() && heapType.isBasic() && !heapType.isShared()) {
+    if (type.isNullableRef() && heapType.isBasic() && !heapType.isShared()) {
       if (type.isExact()) {
         os << "(exact ";
       }
@@ -1627,7 +1633,7 @@ std::ostream& TypePrinter::print(Type type) {
       return os;
     }
     os << "(ref ";
-    if (type.isNullable()) {
+    if (type.isNullableRef()) {
       os << "null ";
     }
     if (type.isExact()) {
@@ -2284,6 +2290,11 @@ void TypeBuilder::setOpen(size_t i, bool open) {
   impl->entries[i].info->isOpen = open;
 }
 
+bool TypeBuilder::isOpen(size_t i) const {
+  assert(i < size() && "index out of bounds");
+  return impl->entries[i].info->isOpen;
+}
+
 void TypeBuilder::setShared(size_t i, Shareability share) {
   assert(i < size() && "index out of bounds");
   impl->entries[i].info->share = share;
@@ -2337,10 +2348,9 @@ bool isValidSupertype(const HeapTypeInfo& sub, const HeapTypeInfo& super) {
     return false;
   }
   if (sub.descriptor) {
-    // A supertype of a type with a (descriptor $x) must either not have a
-    // descriptor or have a (descriptor $y) where $y is the declared supertype
-    // of $x.
-    if (super.descriptor && sub.descriptor->supertype != super.descriptor) {
+    // A supertype of a type with a (descriptor $x) must have a (descriptor $y)
+    // where $y is the declared supertype of $x.
+    if (!super.descriptor || sub.descriptor->supertype != super.descriptor) {
       return false;
     }
   } else {
@@ -2380,6 +2390,9 @@ bool isValidSupertype(const HeapTypeInfo& sub, const HeapTypeInfo& super) {
 
 std::optional<TypeBuilder::ErrorReason>
 validateType(Type type, FeatureSet feats, bool isShared) {
+  if (type == Type::v128 && !feats.hasSIMD()) {
+    return TypeBuilder::ErrorReasonKind::InvalidSIMDType;
+  }
   if (type.isRef()) {
     auto heapType = type.getHeapType();
     if (isShared && !heapType.isShared()) {
@@ -2608,6 +2621,10 @@ buildRecGroup(std::unique_ptr<RecGroupInfo>&& groupInfo,
       if (isTemp(*desc) && !seenTypes.contains(*desc)) {
         return {TypeBuilder::Error{
           i, TypeBuilder::ErrorReasonKind::ForwardDescriptorReference}};
+      }
+      if (type.isOpen() != desc->isOpen()) {
+        return {TypeBuilder::Error{
+          i, TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality}};
       }
     }
     // Describes clauses were already checked as we validated each type in the

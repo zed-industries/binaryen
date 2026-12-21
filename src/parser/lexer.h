@@ -17,6 +17,7 @@
 #ifndef parser_lexer_h
 #define parser_lexer_h
 
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -29,7 +30,6 @@
 #include <variant>
 #include <vector>
 
-#include "support/bits.h"
 #include "support/name.h"
 #include "support/result.h"
 #include "support/string.h"
@@ -40,10 +40,7 @@ struct TextPos {
   size_t line;
   size_t col;
 
-  bool operator==(const TextPos& other) const {
-    return line == other.line && col == other.col;
-  }
-  bool operator!=(const TextPos& other) const { return !(*this == other); }
+  bool operator==(const TextPos&) const = default;
 };
 
 inline std::ostream& operator<<(std::ostream& os, const TextPos& pos) {
@@ -370,7 +367,7 @@ inline std::optional<uint32_t> Lexer::takeAlign() {
     }
     Lexer subLexer(result->substr(6));
     if (auto o = subLexer.takeU32()) {
-      if (Bits::popCount(*o) != 1) {
+      if (std::popcount(*o) != 1) {
         pos = startPos;
         return std::nullopt;
       }
@@ -1048,6 +1045,7 @@ inline bool Lexer::takeComment() {
   }
 
   // Block comment (possibly nested!)
+  auto startPos = pos;
   if (takePrefix("(;"sv)) {
     size_t depth = 1;
     while (depth > 0 && remaining() >= 2) {
@@ -1061,6 +1059,7 @@ inline bool Lexer::takeComment() {
     }
     if (depth > 0) {
       // TODO: Add error production for non-terminated block comment.
+      pos = startPos;
       return false;
     }
     return true;
@@ -1111,8 +1110,14 @@ inline std::optional<Annotation> Lexer::takeAnnotation() {
         pos = startPos;
         return std::nullopt;
       }
-      if (takeSpace() || takeKeyword() || takeInteger() || takeFloat() ||
-          takeStr() || takeIdent()) {
+      // Use peekKeyword + take rather than takeKeyword to avoid calling
+      // advance(), which would clear previously collected annotations.
+      if (auto keyword = peekKeyword()) {
+        take(keyword->size());
+        continue;
+      }
+      if (takeSpace() || takeInteger() || takeFloat() || takeStr() ||
+          takeIdent()) {
         continue;
       }
       if (takePrefix("(@"sv)) {
@@ -1128,7 +1133,8 @@ inline std::optional<Annotation> Lexer::takeAnnotation() {
         ++depth;
         continue;
       }
-      if (takeLParen()) {
+      // Use takePrefix rather than takeLParen to avoid calling advance().
+      if (takePrefix("("sv)) {
         ++depth;
         continue;
       }

@@ -47,12 +47,7 @@ struct VarAbsHeapType {
   // Must be basic and unshared.
   HeapType ht;
 
-  bool operator==(const VarAbsHeapType& other) const {
-    return share == other.share && ht == other.ht;
-  }
-  bool operator!=(const VarAbsHeapType& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const VarAbsHeapType&) const = default;
 };
 
 // Either an exactness or an exactness type variable.
@@ -64,12 +59,7 @@ struct VarDefHeapType {
   // Must be defined.
   HeapType ht;
 
-  bool operator==(const VarDefHeapType& other) const {
-    return exact == other.exact && ht == other.ht;
-  }
-  bool operator!=(const VarDefHeapType& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const VarDefHeapType&) const = default;
 };
 
 // A bottom heap type, an abstract heap type, a defined heap type, or a heap
@@ -82,10 +72,7 @@ struct VarRef {
   VarNullability null;
   VarHeapType ht;
 
-  bool operator==(const VarRef& other) const {
-    return null == other.null && ht == other.ht;
-  }
-  bool operator!=(const VarRef& other) const { return !(*this == other); }
+  bool operator==(const VarRef&) const = default;
 };
 
 // A normal type, a reference type using the extended syntax, or a type
@@ -104,7 +91,9 @@ using VarType = std::variant<Type, VarRef, Index>;
 struct PrincipalType {
   std::vector<VarType> rparams;
   std::vector<VarType> results;
-  bool unreachable;
+  bool unreachable = false;
+
+  PrincipalType() = default;
 
   PrincipalType(std::initializer_list<VarType> params,
                 std::initializer_list<VarType> results,
@@ -132,13 +121,7 @@ struct PrincipalType {
 
   static bool matches(Type type, VarType constraint);
 
-  bool operator==(const PrincipalType& other) const {
-    return rparams == other.rparams && results == other.results &&
-           unreachable == other.unreachable;
-  }
-  bool operator!=(const PrincipalType& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const PrincipalType&) const = default;
 };
 
 std::ostream& operator<<(std::ostream& o, const PrincipalType& type);

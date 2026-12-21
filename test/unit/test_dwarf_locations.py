@@ -3,8 +3,17 @@ import re
 import struct
 
 from scripts.test import shared
+
 from . import utils
-from .test_dwarf_relocation import custom, number, read_uleb, replace_section, section, sections, uleb
+from .test_dwarf_relocation import (
+    custom,
+    number,
+    read_uleb,
+    replace_section,
+    section,
+    sections,
+    uleb,
+)
 
 
 class DWARFLocationTest(utils.BinaryenTestCase):

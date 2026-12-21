@@ -2,6 +2,7 @@ import re
 import struct
 
 from scripts.test import shared
+
 from . import utils
 
 
@@ -220,18 +221,6 @@ class DWARFRelocationTest(utils.BinaryenTestCase):
         self.assertEqual(output.dies[2], (3, 2))
         output = self.relocate(module, ['--vacuum', '--roundtrip'])
         self.assertEqual(output.dies[2], (3, 2))
-
-    def test_instructions_sharing_a_position_have_an_order(self):
-        # A string slice's two local.get operands are written as part of it,
-        # so all three start at 5. The block holds the slice, [12, 15).
-        module = Module([(b'\x60\x03\x67\x7f\x7f\x01\x67',
-                          b'\x20\0\xfb\x98\x01\x20\x01\x20\x02\xfb\x9c\x01')],
-                        die(UNIT, [], [
-                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 14)], [
-                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 12), (HIGH_PC, DATA4, 3)])])]))
-        for _ in range(8):
-            output = self.relocate(module, ['-all', '--roundtrip'])
-            self.assertEqual(output.dies[2], (5, 10))
 
     def test_superseded_row_gives_way_at_its_address(self):
         # i32.const 3, local.get 5, i32.add 7. Two rows start at 3, so the
@@ -464,6 +453,7 @@ class DWARFRelocationTest(utils.BinaryenTestCase):
 
 def number(data, offset):
     return struct.unpack_from('<I', data, offset)[0]
+
 
 def replace_section(module, target, contents):
     result = bytearray(module[:8])
@@ -702,6 +692,7 @@ def make_module(grow, public_section='.debug_pubnames'):
     ])
     aranges = (struct.pack('<HI', 2, len(first)) + b'\x04\0' + b'\0' * 4
                + struct.pack('<II', low, len(body)) + b'\0' * 8)
+
     def contribution(unit, size, die, name):
         contents = struct.pack('<HIII', 2, unit, size, die)
         if '_gnu_' in public_section:

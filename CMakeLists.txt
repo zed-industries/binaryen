@@ -2,10 +2,9 @@
 # https://launchpad.net/ubuntu/focal/+source/cmake
 cmake_minimum_required(VERSION 3.16.3)
 
-# Needed for C++17 (std::path)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum OS X deployment version")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum OS X deployment version")
 
-project(binaryen LANGUAGES C CXX VERSION 132)
+project(binaryen LANGUAGES C CXX VERSION 134)
 include(GNUInstallDirs)
 
 # The C++ standard whose features are required to build Binaryen.
@@ -31,6 +30,9 @@ else()
   set(DEFAULT_LTO OFF)
 endif()
 option(BYN_ENABLE_LTO "Build with LTO" ${DEFAULT_LTO})
+
+option(BYN_PGO_GENERATE "Build with IR PGO instrumentation" OFF)
+set(BYN_PGO_PROFILE_USE_FILE "" CACHE FILEPATH "Profile data file for IR PGO (-fprofile-instr-use)")
 
 # Turn this off to avoid the dependency on gtest.
 option(BUILD_TESTS "Build GTest-based tests" ON)
@@ -87,30 +89,72 @@ option(EMSCRIPTEN_ENABLE_SINGLE_FILE "Enable SINGLE_FILE mode in emscripten buil
 
 option(ENABLE_WERROR "Enable -Werror" ON)
 
-# For git users, attempt to generate a more useful version string
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
-  find_package(Git QUIET REQUIRED)
-  execute_process(COMMAND
-               "${GIT_EXECUTABLE}" --git-dir=${CMAKE_CURRENT_SOURCE_DIR}/.git describe --tags --match version_*
-           RESULT_VARIABLE
-               GIT_VERSION_RESULT
-           OUTPUT_VARIABLE
-               GIT_VERSION
-           OUTPUT_STRIP_TRAILING_WHITESPACE)
-  if(${GIT_VERSION_RESULT})
-    message(WARNING "Error running git describe to determine version")
-  else()
-    set(PROJECT_VERSION "${PROJECT_VERSION} (${GIT_VERSION})")
+# Generate config.h with PROJECT_VERSION (including git describe output when
+# building from a git checkout). This uses a build-time custom command
+# depending on .git/logs/HEAD so switching commits updates the version string
+# without needing to re-run CMake.
+set(VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/config.h")
+set(GEN_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-version.cmake")
+set(GEN_VERSION_DEPS "${GEN_VERSION_SCRIPT}" "${CMAKE_CURRENT_SOURCE_DIR}/config.h.in")
+set(GENERATED_VERSION_FILES "${VERSION_HEADER}")
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --git-dir
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      RESULT_VARIABLE GIT_RESULT
+      OUTPUT_VARIABLE GIT_DIR
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(GIT_RESULT EQUAL 0)
+      get_filename_component(GIT_DIR "${GIT_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+      if(EXISTS "${GIT_DIR}/logs/HEAD")
+        list(APPEND GEN_VERSION_DEPS "${GIT_DIR}/logs/HEAD")
+      else()
+        # Some checkouts (e.g. 'repo' or reflog-disabled) may not have
+        # .git/logs/HEAD; use a non-existent output to force checking git at
+        # build time.
+        list(APPEND GENERATED_VERSION_FILES "${CMAKE_CURRENT_BINARY_DIR}/__fake_config.h")
+      endif()
+    endif()
   endif()
 endif()
 
-# Trunk identifies wasm-opt by the third whitespace-separated version token.
+# Trunk identifies wasm-opt by the third whitespace-separated version token, so
+# an override is reported as given, without the git description.
 set(BINARYEN_VERSION "" CACHE STRING "Override the reported tool version")
 if(BINARYEN_VERSION)
-  set(PROJECT_VERSION "${BINARYEN_VERSION}")
+  set(GEN_VERSION_ARGS "-DPROJECT_VERSION=${BINARYEN_VERSION}")
+else()
+  set(GEN_VERSION_ARGS
+    "-DPROJECT_VERSION=${PROJECT_VERSION}"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}")
 endif()
 
-configure_file(config.h.in config.h)
+set(GEN_VERSION_CMD
+  "${CMAKE_COMMAND}"
+  "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+  "-DOUTPUT_FILE=${VERSION_HEADER}"
+  ${GEN_VERSION_ARGS}
+  -P "${GEN_VERSION_SCRIPT}")
+
+# Also generate config.h at configure time so tools like clang-tidy that run
+# before a build can find it.
+execute_process(COMMAND ${GEN_VERSION_CMD})
+
+add_custom_command(
+  OUTPUT ${GENERATED_VERSION_FILES}
+  DEPENDS ${GEN_VERSION_DEPS}
+  COMMAND ${GEN_VERSION_CMD}
+  COMMENT "Generating config.h")
+
+set_source_files_properties("${VERSION_HEADER}"
+  PROPERTIES GENERATED TRUE
+             HEADER_FILE_ONLY TRUE)
+
+add_custom_target(binaryen_version ALL DEPENDS ${GENERATED_VERSION_FILES})
 
 # Configure threads
 
@@ -241,6 +285,54 @@ if(BYN_ENABLE_LTO)
   endif()
 endif()
 
+if(BYN_PGO_GENERATE AND BYN_PGO_PROFILE_USE_FILE)
+  message(FATAL_ERROR "BYN_PGO_GENERATE and BYN_PGO_PROFILE_USE_FILE cannot both be set")
+endif()
+
+if(BYN_PGO_GENERATE)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "PGO instrumentation is only supported by clang")
+  endif()
+  add_compile_flag("-fprofile-generate")
+  if(MSVC)
+    # On Windows with clang-cl, CMake invokes lld-link directly rather than
+    # linking through the compiler driver. clang-cl embeds a /DEFAULTLIB
+    # directive for clang_rt.profile-*.lib in each object file, so add clang's
+    # compiler-rt directory to the linker library search path.
+    # Note: COMMAND_ERROR_IS_FATAL requires CMake 3.19+.
+    execute_process(
+      COMMAND "${CMAKE_CXX_COMPILER}" -print-runtime-dir
+      OUTPUT_VARIABLE clang_runtime_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+    file(TO_CMAKE_PATH "${clang_runtime_dir}" clang_runtime_dir)
+    if(NOT IS_DIRECTORY "${clang_runtime_dir}")
+      message(FATAL_ERROR "Unable to find clang compiler-rt directory: ${clang_runtime_dir}")
+    endif()
+    add_link_flag("/libpath:\"${clang_runtime_dir}\"")
+  else()
+    add_link_flag("-fprofile-generate")
+  endif()
+endif()
+
+if(BYN_PGO_PROFILE_USE_FILE)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "PGO profile use is only supported by clang")
+  endif()
+  if(NOT EXISTS "${BYN_PGO_PROFILE_USE_FILE}")
+    message(FATAL_ERROR "PGO profile file not found: ${BYN_PGO_PROFILE_USE_FILE}")
+  endif()
+  file(TO_CMAKE_PATH "${BYN_PGO_PROFILE_USE_FILE}" byn_pgo_profile_path)
+  add_compile_flag("-fprofile-instr-use=\"${byn_pgo_profile_path}\"")
+  # Multiple tools (e.g. wasm-as, wasm-reduce) define main(), which collides
+  # with wasm-opt's main() entry in the IR profile and triggers a harmless CFG
+  # hash-mismatch warning under -Wbackend-plugin (promoted by -Werror).
+  add_compile_flag("-Wno-backend-plugin")
+  if(NOT MSVC)
+    add_link_flag("-fprofile-instr-use=\"${byn_pgo_profile_path}\"")
+  endif()
+endif()
+
 if(MSVC)
   if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # multi-core build.
@@ -318,6 +410,10 @@ if(EMSCRIPTEN)
       message(FATAL_ERROR "Expected -O3 to be in release link flags")
     endif()
   endif()
+
+  # Don't exit the process on a fatal error, instead throw, so that JS can
+  # catch.
+  add_compile_flag("-DTHROW_ON_FATAL")
 
   add_link_flag("-sALLOW_MEMORY_GROWTH")
   add_link_flag("-sSTACK_SIZE=5MB")
@@ -415,8 +511,8 @@ else() # MSVC
   add_compile_flag("-Wno-unknown-warning-option")
   add_compile_flag("-Wswitch") # we explicitly expect this in the code
   add_compile_flag("-Wimplicit-fallthrough")
-  add_compile_flag("-Wnon-virtual-dtor" "CXX_ONLY")
-  add_compile_flag("-Wsuggest-override" "CXX_ONLY")
+  add_compile_flag("-Wnon-virtual-dtor")
+  add_compile_flag("-Wsuggest-override")
 
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # Google style requires this, so make sure we compile cleanly with it.
@@ -451,6 +547,7 @@ endif()
 # Declare libbinaryen
 # This will be either be STATIC or SHARED depending on BUILD_SHARED_LIBS
 add_library(binaryen)
+add_dependencies(binaryen binaryen_version)
 
 if(BUILD_SHARED_LIBS)
   add_definitions(-DBUILD_SHARED_LIBS)
@@ -493,7 +590,7 @@ add_subdirectory(src/passes)
 add_subdirectory(src/parser)
 add_subdirectory(src/support)
 add_subdirectory(src/wasm)
-add_subdirectory(src/analysis)
+add_subdirectory(src/fuzzing)
 
 if(BUILD_TOOLS)
   # Build binaryen tools
@@ -565,9 +662,6 @@ if(EMSCRIPTEN)
   # Avoid catching exit as that can confuse error reporting in Node,
   # see https://github.com/emscripten-core/emscripten/issues/17228
   target_link_libraries(binaryen_js PRIVATE "-sNODEJS_CATCH_EXIT=0")
-  # Don't exit the process on a fatal error, instead throw, so that JS can
-  # catch.
-  add_compile_flag("-DTHROW_ON_FATAL")
   install(TARGETS binaryen_js DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
