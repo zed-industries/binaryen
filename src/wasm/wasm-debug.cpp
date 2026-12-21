@@ -1731,6 +1731,9 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
   // may be an offset relative to the low. First, process everything but
   // the high pcs, so we see the low pcs first.
   BinaryLocation oldLowPC = 0, newLowPC = 0;
+  // The linker marks a dead DIE's low_pc. Its addresses map to nothing and are
+  // left as they were read: zero in their place would read as an address.
+  bool isDead = false;
   // An inlined call or lexical block follows the instructions that survive
   // from it, so both of its bounds are needed before either is updated.
   std::optional<BinaryLocations::Span> scope;
@@ -1789,11 +1792,11 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         oldLowPC = oldValue;
         newLowPC = newValue;
         hasLowPC = true;
-        // The linker's marks for a dead DIE are kept: they map to nothing, and
-        // zero in their place would read as an address.
-        bool isDead =
+        isDead =
           oldValue == BinaryLocation(-1) || oldValue == BinaryLocation(-2);
-        yamlValue.Value = isDead ? oldValue : newValue;
+        if (!isDead) {
+          yamlValue.Value = newValue;
+        }
       } else if (attr == llvm::dwarf::DW_AT_stmt_list) {
         // This is an offset into the debug line section.
         yamlValue.Value =
@@ -1828,6 +1831,9 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         llvm::DWARFYAML::FormValue& yamlValue) {
       auto attr = attrSpec.Attr;
       if (attr != llvm::dwarf::DW_AT_high_pc) {
+        return;
+      }
+      if (isDead) {
         return;
       }
       BinaryLocation oldValue = yamlValue.Value, newValue = 0;

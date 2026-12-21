@@ -1478,7 +1478,9 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
               br && br->condition && br->type == Type::none &&
               br->name == curr->name) {
             BranchHints::clear(br, getFunction());
-            list.back() = Builder(*getModule()).makeDrop(br->condition);
+            auto* drop = Builder(*getModule()).makeDrop(br->condition);
+            preserveBranchLocation(br, drop);
+            list.back() = drop;
           }
         }
       }
@@ -1526,9 +1528,9 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
       //   )
       // This is beneficial as the block will likely go away in the binary
       // format (the if arm is an implicit block), and the drop is removed.
-      void preserveBranchLocation(Break* branch, If* replacement) {
-        // The removed br_if becomes the new if's control-flow entry. Retain
-        // its byte-location identity for DWARF line and inline-range updates.
+      void preserveBranchLocation(Break* branch, Expression* replacement) {
+        // The removed br_if's place is taken by its replacement. Retain its
+        // byte-location identity for DWARF line and inline-range updates.
         auto& locations = getFunction()->expressionLocations;
         auto location = locations.extract(branch);
         if (!location.empty()) {

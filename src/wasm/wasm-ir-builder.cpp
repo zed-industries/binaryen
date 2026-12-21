@@ -1003,7 +1003,12 @@ Result<Expression*> IRBuilder::finishScope(Block* block) {
         // We cannot propagate the hoisted value directly because it does not
         // have the correct number of elements. Repackage it.
         CHECK_ERR(packageHoistedValue(*hoisted, hoistedType.size()));
-        CHECK_ERR(makeTupleMake(type.size()));
+        // No instruction makes this tuple. Pushed as one, it would take the
+        // scope's end as its own location, which the scope already has.
+        TupleMake curr(wasm.allocator);
+        curr.operands.resize(type.size());
+        CHECK_ERR(visitTupleMake(&curr));
+        pushSynthetic(builder.makeTupleMake(curr.operands));
       }
     }
   }

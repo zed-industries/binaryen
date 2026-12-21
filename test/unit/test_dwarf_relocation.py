@@ -390,6 +390,36 @@ class DWARFRelocationTest(utils.BinaryenTestCase):
         output = self.relocate(module, ['--roundtrip'])
         self.assertEqual(output.dies[2:], [(5, 2), (7, 1), (8, 1)])
 
+    def test_tuple_made_for_a_block_result_has_no_location(self):
+        # local.get 3, local.get 5, block 7, end 9. The block passes its two
+        # parameters through, and the reader makes a tuple of them where it
+        # ends. The end is the block's, and no two instructions share one.
+        module = Module([(b'\x60\x02\x7f\x7f\x02\x7f\x7f', b'\x20\0\x20\x01\x02\0\x0b')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 9)])]))
+        output = self.relocate(module, ['-all', '--roundtrip'])
+        self.assertEqual(output.dies[1], (2, 18))
+
+    def test_dead_die_keeps_its_addresses(self):
+        # The linker marks what it removed with -1 or -2 as its low_pc.
+        for mark in (0xffffffff, 0xfffffffe):
+            module = Module([(NULLARY, b'\x01')],
+                            die(UNIT, [], [
+                                die(SUBPROGRAM, [(LOW_PC, ADDR, mark), (HIGH_PC, ADDR, mark)]),
+                                die(SUBPROGRAM, [(LOW_PC, ADDR, mark), (HIGH_PC, DATA4, 3)])]))
+            output = self.relocate(module, ['--roundtrip'], passes=2)
+            self.assertEqual(output.dies[1:], [(mark, mark), (mark, 3)])
+
+    def test_scope_on_a_branch_follows_the_drop_that_replaces_it(self):
+        # block 3, local.get 5, br_if 7, end 9, local.get 10. The branch goes
+        # where the block ends anyway, so only its condition is kept.
+        module = Module([(UNARY, b'\x02\x40\x20\0\x0d\0\x0b\x20\0')],
+                        die(UNIT, [], [
+                            die(SUBPROGRAM, [(LOW_PC, ADDR, 2), (HIGH_PC, DATA4, 11)], [
+                                die(LEXICAL_BLOCK, [(LOW_PC, ADDR, 7), (HIGH_PC, DATA4, 2)])])]))
+        output = self.relocate(module, ['--remove-unused-brs'])
+        self.assertEqual(output.dies[2], (7, 1))
+
     def relocate(self, module, options, passes=1):
         with open('output.wasm', 'wb') as stream:
             stream.write(module.encode())
