@@ -410,6 +410,18 @@ class DWARFRelocationTest(utils.BinaryenTestCase):
             output = self.relocate(module, ['--roundtrip'], passes=2)
             self.assertEqual(output.dies[1:], [(mark, mark), (mark, 3)])
 
+    def test_dead_unit_keeps_its_range_lists(self):
+        # nop 3, call 4. The range is an offset from the unit's low_pc, which
+        # the linker marked. With that added it would wrap onto the call.
+        for mark in (0xffffffff, 0xfffffffe):
+            module = Module([(NULLARY, b'\x01\x10\0')],
+                            die(UNIT, [(LOW_PC, ADDR, mark)], [
+                                die(LEXICAL_BLOCK, [(RANGES, SEC_OFFSET, 0)])]),
+                            ranges=[(5, 7), (6, 8), (0, 0)])
+            output = self.relocate(module, ['--roundtrip'], passes=2)
+            self.assertEqual(output.dies[0], (mark,))
+            self.assertEqual(output.ranges, [(5, 7), (6, 8), (0, 0)])
+
     def test_scope_on_a_branch_follows_the_drop_that_replaces_it(self):
         # block 3, local.get 5, br_if 7, end 9, local.get 10. The branch goes
         # where the block ends anyway, so only its condition is kept.

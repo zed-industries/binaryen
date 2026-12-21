@@ -1189,6 +1189,13 @@ static bool isTombstone(uint32_t x) {
   return x == 0 || x == uint32_t(-1) || x == uint32_t(-2);
 }
 
+// The linker's marks for the address of something it removed. Unlike zero,
+// they are never an address or an offset. What has one, or is relative to
+// one, describes no code and is left as it was read.
+static bool isDeadAddress(BinaryLocation x) {
+  return x == BinaryLocation(-1) || x == BinaryLocation(-2);
+}
+
 // Update debug lines, and update the locationUpdater with debug line offset
 // changes so we can update offsets into the debug line section.
 static void updateDebugLines(llvm::DWARFYAML::Data& data,
@@ -1665,13 +1672,14 @@ updateRangeList(llvm::dwarf::Tag tag,
       selection = unit.ranges.size();
       unit.ranges.push_back({i, start, 0});
       first = unit.ranges.size();
-    } else if (start == RangeTombstone ||
+    } else if (start == RangeTombstone || isDeadAddress(oldBase) ||
                (!oldBase && (isTombstone(start) || isTombstone(end))) ||
                (start == 0 && end == 1 &&
                 !locationUpdater.hasOldCodeAt(oldBase))) {
-      // An invalid entry stays as it is. A zero is an offset when there is a
-      // base for it, but (0, 1) is also what this code used to emit for a
-      // dead range. That is what it is where there is no code for it to hold.
+      // An invalid entry stays as it is, and so does one under a dead base.
+      // A zero is an offset when there is a base for it, but (0, 1) is also
+      // what this code used to emit for a dead range. That is what it is
+      // where there is no code for it to hold.
       verbatim.push_back({i, start, end});
     } else {
       auto now = getNewDIERange(
@@ -1731,8 +1739,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
   // may be an offset relative to the low. First, process everything but
   // the high pcs, so we see the low pcs first.
   BinaryLocation oldLowPC = 0, newLowPC = 0;
-  // The linker marks a dead DIE's low_pc. Its addresses map to nothing and are
-  // left as they were read: zero in their place would read as an address.
+  // Whether the low_pc marks this DIE as dead.
   bool isDead = false;
   // An inlined call or lexical block follows the instructions that survive
   // from it, so both of its bounds are needed before either is updated.
@@ -1782,7 +1789,8 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
           newValue = locationUpdater.getNewFuncStart(oldValue);
           // Per the DWARF spec, "The base address of a compile unit is
           // defined as the value of the DW_AT_low_pc attribute, if present."
-          unit.bases = {oldValue, newValue};
+          unit.bases = {oldValue,
+                        isDeadAddress(oldValue) ? oldValue : newValue};
         } else if (tag == llvm::dwarf::DW_TAG_subprogram) {
           newValue = locationUpdater.getNewFuncStart(oldValue);
         } else {
@@ -1792,8 +1800,7 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
         oldLowPC = oldValue;
         newLowPC = newValue;
         hasLowPC = true;
-        isDead =
-          oldValue == BinaryLocation(-1) || oldValue == BinaryLocation(-2);
+        isDead = isDeadAddress(oldValue);
         if (!isDead) {
           yamlValue.Value = newValue;
         }
@@ -1815,11 +1822,15 @@ static void updateDIE(const llvm::DWARFDebugInfoEntry& DIE,
   if (entryPC && !hasLowPC) {
     // LLVM takes this as the unit's base when there is no low_pc.
     BinaryLocation oldValue = entryPC->Value;
-    BinaryLocation newValue = locationUpdater.hasOldFuncStart(oldValue)
-                                ? locationUpdater.getNewFuncStart(oldValue)
-                                : locationUpdater.getNewStart(oldValue);
-    unit.bases = {oldValue, newValue};
-    entryPC->Value = newValue;
+    if (isDeadAddress(oldValue)) {
+      unit.bases = {oldValue, oldValue};
+    } else {
+      BinaryLocation newValue = locationUpdater.hasOldFuncStart(oldValue)
+                                  ? locationUpdater.getNewFuncStart(oldValue)
+                                  : locationUpdater.getNewStart(oldValue);
+      unit.bases = {oldValue, newValue};
+      entryPC->Value = newValue;
+    }
   }
   // Next, process the high_pcs.
   // TODO: do this more efficiently, without a second traversal (but that's a
@@ -2077,6 +2088,8 @@ static void updateLoc(llvm::DWARFYAML::Data& yaml,
     } else if (isEndMarkerLoc(loc)) {
       // This is an end marker, this list is done; reset the base.
       atStart = true;
+    } else if (isDeadAddress(oldBase)) {
+      // An offset from the base of a dead unit stays as it is.
     } else {
       // This is a normal entry, try to find what it should be updated to. First
       // de-relativize it to the base to get the absolute address, then look for
