@@ -31,7 +31,7 @@ TEST_F(PrintTest, RemovingTaggedCatchPreservesCatchAllLocation) {
   // Supply debug data at read time so the reader tracks instruction PCs.
   input.customSections.push_back({".debug_ranges", {}});
   BufferWithRandomAccess bytes;
-  WasmBinaryWriter(&input, bytes, PassOptions{}).write();
+  WasmBinaryWriter(&input, bytes, PassOptions()).write();
   std::vector<char> binary(bytes.begin(), bytes.end());
   Module wasm;
   WasmBinaryReader reader(wasm, FeatureSet::All, binary);
@@ -45,7 +45,7 @@ TEST_F(PrintTest, RemovingTaggedCatchPreservesCatchAllLocation) {
   auto& ranges = wasm.customSections.front().data;
   ranges = {7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   BufferWithRandomAccess output;
-  WasmBinaryWriter(&wasm, output, PassOptions{}).write();
+  WasmBinaryWriter(&wasm, output, PassOptions()).write();
   EXPECT_EQ(
     ranges,
     (std::vector<char>{5, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
@@ -61,7 +61,7 @@ static std::vector<char> relocateRangeAfter(const std::vector<Index>& order) {
   // Supply debug data at read time so the reader tracks instruction PCs.
   input.customSections.push_back({".debug_ranges", {}});
   BufferWithRandomAccess bytes;
-  WasmBinaryWriter(&input, bytes, PassOptions{}).write();
+  WasmBinaryWriter(&input, bytes, PassOptions()).write();
   std::vector<char> binary(bytes.begin(), bytes.end());
   Module wasm;
   WasmBinaryReader reader(wasm, FeatureSet::All, binary);
@@ -78,7 +78,7 @@ static std::vector<char> relocateRangeAfter(const std::vector<Index>& order) {
     {".debug_info", {14, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, 1, 2, 0, 0, 0, 0, 0}},
     {".debug_ranges", {4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}};
   BufferWithRandomAccess output;
-  WasmBinaryWriter(&wasm, output, PassOptions{}).write();
+  WasmBinaryWriter(&wasm, output, PassOptions()).write();
   return wasm.customSections.back().data;
 }
 
@@ -102,7 +102,7 @@ TEST_F(PrintTest, LineRowFollowsEachRunWhenInstructionsMoveApart) {
   // Supply debug data at read time so the reader tracks instruction PCs.
   input.customSections.push_back({".debug_line", {}});
   BufferWithRandomAccess bytes;
-  WasmBinaryWriter(&input, bytes, PassOptions{}).write();
+  WasmBinaryWriter(&input, bytes, PassOptions()).write();
   std::vector<char> binary(bytes.begin(), bytes.end());
   Module wasm;
   WasmBinaryReader reader(wasm, FeatureSet::All, binary);
@@ -125,7 +125,7 @@ TEST_F(PrintTest, LineRowFollowsEachRunWhenInstructionsMoveApart) {
   list.erase(list.begin() + 2);
   list.push_back(moved);
   BufferWithRandomAccess output;
-  WasmBinaryWriter(&wasm, output, PassOptions{}).write();
+  WasmBinaryWriter(&wasm, output, PassOptions()).write();
 
   testing::internal::CaptureStdout();
   Debug::dumpDWARF(wasm);
