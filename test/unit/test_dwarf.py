@@ -77,7 +77,7 @@ class DWARFTest(utils.BinaryenTestCase):
                     ], capture_output=True)
                 self.assertEqual(result.stderr, '')
                 rows = re.findall(
-                    r'^\s+0x[0-9a-f]+\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)\s+([^\n]+)',
+                    r'^\s+0x[0-9a-f]+\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)\s+([^\r\n]+)',
                     result.stdout, re.MULTILINE)
                 expected = [
                     ('10', str(discriminator), 'is_stmt'),

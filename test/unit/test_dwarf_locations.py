@@ -27,7 +27,8 @@ class DWARFLocationTest(utils.BinaryenTestCase):
         if error:
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stdout, '')
-            self.assertEqual(result.stderr, f'Fatal: {error}\n')
+            # Windows writes the line ending as two characters.
+            self.assertEqual(result.stderr.splitlines(), [f'Fatal: {error}'])
             return
         with open('lines-out.wasm', 'rb') as stream:
             return sections(stream.read())
@@ -125,7 +126,7 @@ class DWARFLocationTest(utils.BinaryenTestCase):
         with open('adjacent-out.wasm', 'rb') as stream:
             call = sections(stream.read())['CODE'].index(b'\x10\x00')
         rows = re.findall(
-            r'^\s+(0x[0-9a-f]+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+([^\n]+)',
+            r'^\s+(0x[0-9a-f]+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+([^\r\n]+)',
             result.stdout, re.MULTILINE)
         shared_rows = [row for row in rows if int(row[0], 16) == call]
         self.assertEqual(len(shared_rows), 2)
@@ -166,7 +167,7 @@ class DWARFLocationTest(utils.BinaryenTestCase):
                         shared.WASM_OPT + ['source-out.wasm', '-g', '--dwarfdump'],
                         capture_output=True)
                     rows = re.findall(
-                        r'^\s+(0x[0-9a-f]+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+([^\n]+)',
+                        r'^\s+(0x[0-9a-f]+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+([^\r\n]+)',
                         result.stdout, re.MULTILINE)
                     location = None
                     for address, line, column, flags in rows:
